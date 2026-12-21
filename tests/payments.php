@@ -53,7 +53,7 @@ function payment_uuid(): string { static $n = 0; return sprintf('00000000-0000-4
 function payment_request(string $id, string $size = 'S', int $quantity = 1): array {
     $items = [['id' => $id, 'size' => $size, 'qty' => $quantity]];
     return ['requestId' => payment_uuid(), 'items' => $items, 'expectedTotalAmount' => mahara_payments_quote($items)['totalAmount'],
-        'customer' => ['name' => 'Покупатель', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'],
+        'customer' => ['firstName' => 'Иван', 'lastName' => 'Покупатель', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'],
         'delivery' => ['city' => 'Москва', 'point' => 'MSK-1', 'address' => 'Пункт выдачи', 'quoteId' => 'fixture-shipping-quote'], 'acceptedTerms' => true];
 }
 function payment_signed(array $order, string $status, ?int $amount = null): array {
@@ -156,14 +156,36 @@ mahara_db()->exec('CREATE TABLE checkout_orders (
     refund_request_id TEXT UNIQUE, refund_requested_at INTEGER, receipt_status TEXT NOT NULL DEFAULT \'not_verified\'
 )');
 $legacyId = str_repeat('9', 32);
-mahara_query('INSERT INTO checkout_orders(id,number,request_id,request_payload,access_token,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,terminal_key,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [$legacyId, 'LEGACY-ORDER', payment_uuid(), '[]', 'fixture-access', '[]', '{}', '{}', 190000, 0, 'failed', 'TEST-TERMINAL', 1, 1, 1]);
+$legacyCustomer = ['name' => 'Старый Покупатель', 'email' => 'legacy@example.test', 'phone' => '+79991234567'];
+$legacyRequest = ['requestId' => payment_uuid(), 'items' => [['id' => $id, 'size' => 'S', 'qty' => 1]], 'customer' => $legacyCustomer,
+    'delivery' => ['city' => 'Москва', 'point' => 'MSK-1', 'address' => 'Пункт выдачи', 'quoteId' => 'fixture-shipping-quote'], 'acceptedTerms' => true, 'expectedTotalAmount' => 190000];
+$legacyPayload = json_encode([$legacyRequest['items'], $legacyCustomer, $legacyRequest['delivery'], 190000], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+$legacyCustomerJson = json_encode($legacyCustomer, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
+mahara_query('INSERT INTO checkout_orders(id,number,request_id,request_payload,access_token,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,terminal_key,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [$legacyId, 'LEGACY-ORDER', $legacyRequest['requestId'], $legacyPayload, 'fixture-access', '[]', $legacyCustomerJson, '{}', 190000, 0, 'failed', 'TEST-TERMINAL', 1, 1, 1]);
 mahara_payments_schema();
 $legacy = mahara_payments_view(mahara_payments_row($legacyId), true)['order'];
 payment_verify($legacy['number'] === 'LEGACY-ORDER' && $legacy['acceptance'] === ['acceptedAt' => null, 'termsUrl' => '', 'privacyUrl' => '', 'legalVersion' => ''], 'Schema upgrade preserves old order and honestly leaves historic acceptance unknown.');
+payment_verify($legacy['customer'] === $legacyCustomer && mahara_payments_row($legacyId)['customer_json'] === $legacyCustomerJson, 'Legacy combined-name customers remain readable without splitting or rewriting their stored data.');
+$legacyEnabled = $GLOBALS['mahara_payments_test_config']['enabled']; $GLOBALS['mahara_payments_test_config']['enabled'] = true;
+mahara_query("UPDATE checkout_orders SET status='payment_pending',last_checked=? WHERE id=?", [time(), $legacyId]);
+$beforeLegacyCalls = count($calls); $legacyRowBefore = mahara_payments_row($legacyId);
+foreach ([1, 2] as $retry) {
+    $legacyAgain = mahara_payments_create($legacyRequest);
+    payment_verify($legacyAgain['order']['id'] === $legacyId && $legacyAgain['accessToken'] === 'fixture-access', 'An exact pre-deployment legacy request recovers the existing order.');
+}
+payment_verify(count($calls) === $beforeLegacyCalls && mahara_payments_row($legacyId) === $legacyRowBefore && (int)mahara_query('SELECT COUNT(*) FROM checkout_orders')->fetchColumn() === 1, 'Legacy retries do not issue Init, create another order or rewrite legacy fields.');
+$modifiedLegacy = $legacyRequest; $modifiedLegacy['customer']['name'] = 'Другой Покупатель';
+payment_create_error(409, $modifiedLegacy, false, 'A legacy retry still requires the exact canonical customer payload.');
+$modifiedLegacy = $legacyRequest; $modifiedLegacy['items'][0]['qty'] = 2;
+payment_create_error(409, $modifiedLegacy, false, 'A legacy retry cannot substitute different items.');
+$newLegacy = $legacyRequest; $newLegacy['requestId'] = payment_uuid();
+payment_create_error(400, $newLegacy, false, 'A new request can never create an order with the legacy combined-name schema.');
+$GLOBALS['mahara_payments_test_config']['enabled'] = $legacyEnabled;
 mahara_query('DELETE FROM checkout_orders WHERE id=?', [$legacyId]);
 payment_error(409, static fn() => mahara_payments_quote([['id' => $id, 'size' => 'S', 'qty' => 1]]), 'Uninitialized stock cannot be sold');
 foreach (['S', 'M'] as $size) mahara_inventory_movement(['requestId' => payment_uuid(), 'productId' => $id, 'size' => $size, 'type' => 'receipt', 'quantity' => 12, 'expectedRevision' => 0, 'note' => ''], 'fixture');
 $request = payment_request($id, 'S', 2);
+$request['customer']['contactMethod'] = 'telegram'; $request['customer']['contactValue'] = ' @buyer_fixture ';
 $quote = mahara_payments_quote($request['items']);
 payment_verify($quote['totalAmount'] === 380000 && $quote['deliveryAmount'] === 0 && $quote['items'][0]['unitAmount'] === 190000, 'Quote uses server price in kopecks and receiver-paid delivery is not charged.');
 payment_error(503, static fn() => mahara_payments_create($request), 'Disabled checkout creates no order');
@@ -190,6 +212,34 @@ $noConsent = $request; $noConsent['acceptedTerms'] = false; $beforeConsentCalls 
 payment_error(400, static fn() => mahara_payments_create($noConsent), 'Draft availability never substitutes for customer acceptance');
 payment_verify(count($calls) === $beforeConsentCalls && (int)mahara_query('SELECT COUNT(*) FROM checkout_orders')->fetchColumn() === 0, 'Missing acceptance creates no order or bank request.');
 $GLOBALS['mahara_payments_test_config']['terms_url'] = 'https://merchant.example.test/terms';
+$customerBase = ['firstName' => ' Иван ', 'lastName' => ' Тестов ', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'];
+$normalized = mahara_payments_customer($customerBase);
+payment_verify($normalized === ['firstName' => 'Иван', 'lastName' => 'Тестов', 'name' => 'Иван Тестов', 'email' => 'buyer@example.test', 'phone' => '+79991234567', 'contactMethod' => '', 'contactValue' => ''], 'New customers get separately stored names, a server-derived full name, normalized phone and empty optional contact fields.');
+foreach ([['李', '王'], ['Анна-Мария', "О'Нил"], ['José', 'D’Angelo'], [str_repeat('Я', 70), str_repeat('李', 70)]] as [$firstName, $lastName]) {
+    $normalized = mahara_payments_customer(array_replace($customerBase, compact('firstName', 'lastName')));
+    payment_verify($normalized['name'] === $firstName . ' ' . $lastName, 'Single-letter Unicode and compound personal names are accepted up to 70 characters per field.');
+}
+foreach (['telegram' => '@buyer_fixture', 'whatsapp' => '+7 999 123-45-67', 'max' => 'https://max.ru/u/fixture-contact', 'phone' => '+79991234567', 'email' => 'preferred@example.test'] as $method => $value) {
+    $normalized = mahara_payments_customer($customerBase + ['contactMethod' => $method, 'contactValue' => ' ' . $value . ' ']);
+    payment_verify($normalized['contactMethod'] === $method && $normalized['contactValue'] === $value && $normalized['email'] === 'buyer@example.test' && $normalized['phone'] === '+79991234567', 'Preferred contact is stored separately and never replaces fiscal email or delivery phone: ' . $method);
+}
+payment_verify(strlen(mahara_payments_customer($customerBase + ['contactMethod' => 'telegram', 'contactValue' => str_repeat('a', 254)])['contactValue']) === 254, 'The contact field accepts its exact documented length boundary.');
+$invalidCustomers = [];
+foreach (['firstName', 'lastName'] as $field) {
+    $missing = $customerBase; unset($missing[$field]); $invalidCustomers[] = $missing;
+    foreach (['', '   ', '123', "'- ", 'Иван2', '🙂', "Иван\r\nПодмена", str_repeat('Я', 71), [], null] as $value) $invalidCustomers[] = array_replace($customerBase, [$field => $value]);
+}
+$invalidCustomers[] = $customerBase + ['name' => 'Подмена полного имени'];
+foreach ([['telegram', ''], ['', '@buyer'], ['unsupported', '@buyer'], ["\ntelegram", '@buyer'], [[], '@buyer'], ['telegram', []], ['telegram', str_repeat('a', 255)],
+    ['telegram', "@buyer\r\nBcc: other@example.test"], ['telegram', "\n@buyer"], ['max', '<script>alert(1)</script>'], ['max', "@buyer\u{2028}other"], ['max', "@buyer\u{202e}other"]] as [$method, $value]) {
+    $invalidCustomers[] = $customerBase + ['contactMethod' => $method, 'contactValue' => $value];
+}
+$beforeCustomerCalls = count($calls);
+foreach ($invalidCustomers as $badCustomer) {
+    $invalidRequest = $request; $invalidRequest['customer'] = $badCustomer;
+    payment_create_error(400, $invalidRequest, false, 'Malformed names, extra identity fields or incomplete/unsafe preferred contacts cannot create orders.');
+}
+payment_verify(count($calls) === $beforeCustomerCalls && (int)mahara_query('SELECT COUNT(*) FROM checkout_orders')->fetchColumn() === 0 && mahara_payments_reserved($id, 'S') === 0, 'Invalid customer data reaches neither bank transport nor order/reservation writes.');
 $tampered = $request; $tampered['items'][0]['unitAmount'] = 1;
 payment_error(400, static fn() => mahara_payments_create($tampered), 'Client price field is rejected');
 $stale = $request; $stale['expectedTotalAmount'] = 370000;
@@ -225,6 +275,10 @@ payment_verify($raceStatuses === [201, 409] && mahara_payments_reserved($id, 'M'
 foreach ($raceResults as $raceResult) if ($raceResult['status'] === 201) mahara_payments_notification(payment_signed(mahara_payments_row($raceResult['id']), 'CANCELED'));
 payment_verify(mahara_payments_reserved($id, 'M') === 0, 'Concurrent fixture reservation is safely released by verified cancellation.');
 $created = mahara_payments_create($request); $orderId = $created['order']['id']; $row = mahara_payments_row($orderId);
+$storedCustomer = json_decode($row['customer_json'], true, 64, JSON_THROW_ON_ERROR);
+payment_verify($storedCustomer === ['firstName' => 'Иван', 'lastName' => 'Покупатель', 'name' => 'Иван Покупатель', 'email' => 'buyer@example.test', 'phone' => '+79991234567', 'contactMethod' => 'telegram', 'contactValue' => '@buyer_fixture'], 'Checkout persists the split identity and preferred contact in the actual order snapshot.');
+$receiptCustomer = mahara_payments_receipt($row);
+payment_verify(mahara_payments_view($row, true)['order']['customer'] === $storedCustomer && $receiptCustomer['Email'] === 'buyer@example.test' && $receiptCustomer['Phone'] === '+79991234567' && !str_contains(json_encode($receiptCustomer, JSON_THROW_ON_ERROR), '@buyer_fixture'), 'The admin order exposes preferred contact, while the bank receipt retains the original fiscal email/phone and no messenger handle.');
 payment_verify($created['order']['status'] === 'payment_pending' && str_starts_with($created['payment']['url'], 'https://qr.nspk.ru/'), 'Created order exposes only SBP link and pending status.');
 payment_verify(is_string($created['payment']['qrSvg']) && $created['payment']['qrSvg'] === $row['qr_svg'] && !preg_match('/\s(?:style|id|text-rendering)=/', $created['payment']['qrSvg']), 'The observed bank IMAGE format is safely persisted and returned for checkout display.');
 payment_verify(!isset($created['order']['customer']) && !isset($created['order']['delivery']) && !isset($created['order']['paymentId']), 'Public order does not expose contact information or bank metadata.');
@@ -245,8 +299,10 @@ $notCreated = true; $again = mahara_payments_create($request, $notCreated);
 unset($GLOBALS['mahara_shipping_fixture_expired']);
 payment_verify($again['order']['id'] === $orderId && $again['accessToken'] === $created['accessToken'] && count(array_filter($calls, static fn(string $method): bool => $method === 'Init')) === 1, 'Retry reuses order and payment instead of Init.');
 payment_verify($notCreated === false && mahara_payments_reserved($id, 'S') === 2, 'An accepted request recovers after shipping expiry without another reservation or a rejection marker.');
-$tampered = $request; $tampered['customer']['name'] = 'Другой покупатель';
+$tampered = $request; $tampered['customer']['firstName'] = 'Другой';
 payment_create_error(409, $tampered, false, 'An existing-order identity conflict must not authorize a new request.');
+$tampered = $request; $tampered['customer']['contactValue'] = '@other_contact';
+payment_create_error(409, $tampered, false, 'A preferred-contact change cannot silently alter an existing idempotent order.');
 $otherPending = mahara_payments_create(payment_request($id, 'S')); $otherRow = mahara_payments_row($otherPending['order']['id']);
 payment_verify(mahara_payments_reserved($id, 'S') === 3, 'Reservations for independent orders accumulate.');
 payment_error(409, static fn() => mahara_payments_quote([['id' => $id, 'size' => 'S', 'qty' => 11]]), 'Other orders cannot oversell reserved stock');

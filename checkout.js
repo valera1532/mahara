@@ -425,8 +425,35 @@
     return attempt;
   }
 
+  function updateContactFields() {
+    const method = $('#customer-contact-method').value;
+    const messenger = {
+      telegram: ['Контакт в Telegram', '@username, ссылка или телефон', 'Укажите имя пользователя, ссылку на профиль или телефон, по которому вас можно найти в Telegram.'],
+      whatsapp: ['Контакт в WhatsApp', '+7 999 123-45-67', 'Укажите телефон, к которому привязан WhatsApp.'],
+      max: ['Контакт в MAX', 'Телефон или ссылка на профиль', 'Укажите телефон или ссылку, по которым с вами можно связаться в MAX.'],
+    }[method];
+    const input = $('#customer-contact-value');
+    hide('[data-contact-field]', !messenger); input.disabled = !messenger; input.required = Boolean(messenger);
+    input.setCustomValidity(''); input.inputMode = method === 'whatsapp' ? 'tel' : 'text';
+    $('[data-contact-label]').textContent = messenger?.[0] || 'Контакт для связи';
+    input.placeholder = messenger?.[1] || '';
+    $('#contact-value-help').textContent = messenger?.[2] || '';
+    $('#contact-method-help').textContent = method === 'phone' ? 'Используем телефон, указанный выше.' : method === 'email' ? 'Используем электронную почту, указанную выше.' : messenger ? 'Укажите удобный контакт ниже.' : 'Можно оставить без выбора — свяжемся по телефону или электронной почте.';
+  }
+
+  function preferredContact() {
+    const method = $('#customer-contact-method').value;
+    const value = method === 'phone' ? $('#customer-phone').value : method === 'email' ? $('#customer-email').value : method ? $('#customer-contact-value').value : '';
+    return { contactMethod: method, contactValue: value.trim() };
+  }
+
   function restoreAttemptFields(body) {
-    for (const key of ['name', 'phone', 'email']) $(`#customer-${key}`).value = body.customer[key] || '';
+    $('#customer-first-name').value = body.customer.firstName || '';
+    $('#customer-last-name').value = body.customer.lastName || '';
+    for (const key of ['phone', 'email']) $(`#customer-${key}`).value = body.customer[key] || '';
+    $('#customer-contact-method').value = body.customer.contactMethod || '';
+    updateContactFields();
+    $('#customer-contact-value').value = body.customer.contactValue || '';
     for (const key of ['city', 'point', 'address']) $(`#delivery-${key}`).value = body.delivery[key] || '';
     $('#accepted-terms').checked = body.acceptedTerms === true;
   }
@@ -483,7 +510,12 @@
     const normalizedPhone = $('#customer-phone').value.replace(/[\s()-]/g, '');
     $('#customer-phone').setCustomValidity(/^(?:\+[1-9][0-9]{9,14}|8[0-9]{10})$/.test(normalizedPhone) ? '' : 'Укажите телефон с кодом страны, например +7 999 123-45-67.');
     $('#customer-email').setCustomValidity($('#customer-email').value.trim().length <= 64 ? '' : 'Используйте адрес электронной почты длиной до 64 символов.');
-    $('#customer-name').setCustomValidity($('#customer-name').value.trim() ? '' : 'Укажите имя получателя.');
+    for (const [selector, label] of [['#customer-first-name', 'Имя'], ['#customer-last-name', 'Фамилия']]) {
+      const input = $(selector); const value = input.value.trim();
+      input.setCustomValidity(value && [...value].length <= 70 && /\p{L}/u.test(value) && /^[\p{L}\p{M} '’ʼ-]+$/u.test(value) ? '' : `${label}: используйте буквы, пробел, дефис или апостроф, до 70 символов.`);
+    }
+    const contact = preferredContact();
+    $('#customer-contact-value').setCustomValidity(!$('#customer-contact-value').disabled && (!contact.contactValue || [...contact.contactValue].length > 254 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]/u.test(contact.contactValue)) ? 'Укажите контакт в одну строку без разметки, до 254 символов.' : '');
     if (!form.reportValidity()) return;
     clearError();
     try {
@@ -497,7 +529,7 @@
       const delivery = state.config.delivery?.mode === 'cdek_receiver'
         ? { city: shipping.quote.point.city, point: shipping.quote.point.code, address: shipping.quote.point.address, quoteId: shipping.quote.quoteId }
         : { city: values.get('city').trim(), point: values.get('point').trim(), address: values.get('address').trim() };
-      const body = { items, customer: { name: values.get('name').trim(), email: values.get('email').trim(), phone: values.get('phone').trim() }, delivery, acceptedTerms: true, expectedTotalAmount: state.quote.totalAmount };
+      const body = { items, customer: { firstName: values.get('firstName').trim(), lastName: values.get('lastName').trim(), email: values.get('email').trim(), phone: values.get('phone').trim(), ...contact }, delivery, acceptedTerms: true, expectedTotalAmount: state.quote.totalAmount };
       if (!crypto.subtle) throw new CheckoutError('Для оплаты откройте защищённую версию сайта через HTTPS.');
       await sendAttempt(rememberAttempt(body));
     } catch (error) {
@@ -655,7 +687,8 @@
 
   $('[data-checkout-form]').addEventListener('submit', submit);
   $('#accepted-terms').addEventListener('change', updateSubmit);
-  for (const selector of ['#customer-name', '#customer-phone', '#customer-email']) $(selector).addEventListener('input', () => $(selector).setCustomValidity(''));
+  for (const selector of ['#customer-first-name', '#customer-last-name', '#customer-phone', '#customer-email', '#customer-contact-value']) $(selector).addEventListener('input', () => $(selector).setCustomValidity(''));
+  $('#customer-contact-method').addEventListener('change', () => { $('#customer-contact-value').value = ''; updateContactFields(); });
   $('#delivery-city').addEventListener('input', () => {
     if (state.config?.delivery?.mode !== 'cdek_receiver') return;
     cancelCitySearch(); shipping.city = null; resetPoints(); closeCitySuggestions(true);
@@ -730,6 +763,7 @@
   window.addEventListener('pageshow', event => { if (event.persisted && state.orderId) checkStatus(true); });
   const orderId = new URLSearchParams(location.search).get('order');
   const access = new URLSearchParams(location.hash.slice(1)).get('access');
+  updateContactFields();
   configureRecovery();
   if (access !== null) recoverAccess(access);
   else if (orderId !== null) restoreOrder(orderId);

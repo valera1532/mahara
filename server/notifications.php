@@ -158,6 +158,8 @@ function mahara_order_shop_mail_message(array $job, array $row, string $label): 
     $body .= "\nСтоимость товаров и оплачиваемых на сайте услуг: " . number_format((int)$row['total_amount'] / 100, 2, ',', ' ') . " ₽.\n";
     $body .= "\nПолучатель: " . mahara_order_mail_text($customer['name'] ?? '', 150);
     $body .= "\nТелефон получателя: " . mahara_order_mail_text($customer['phone'] ?? '', 24);
+    $contact = mahara_order_contact_text(is_array($customer) ? $customer : []);
+    if ($contact !== '') $body .= "\nУдобный способ связи: " . $contact;
     $body .= "\nГород доставки: " . mahara_order_mail_text($delivery['city'] ?? '', 150);
     $point = mahara_order_mail_text($delivery['point'] ?? '', 250);
     if ($point !== '') $body .= (!empty($delivery['quoteId']) ? "\nПВЗ СДЭК (код): " : "\nПункт выдачи: ") . $point;

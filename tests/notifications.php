@@ -140,6 +140,17 @@ foreach (["Получатель: Тестовый покупатель\n", "Те
 notification_verify(str_contains($messages[1]['body'], 'https://shop.example.test/orders.html?order=' . $id . "\n") && !str_contains($messages[1]['body'], $accessToken) && !str_contains($messages[1]['body'], $createdToken) && !str_contains($messages[1]['body'], 'Buyer@example.test'), 'The shop link pins the exact order in the authenticated admin page without exposing customer capabilities or email.');
 $expectedCustomer = "Заказ создан.\nНомер заказа: MH-FIXTURE-1\n\nТестовое худи · M × 2\n\nСтоимость товаров и оплачиваемых на сайте услуг: 33 800,00 ₽.\nДоставка СДЭК оплачивается отдельно перевозчику.\n\nОткрыть заказ (одноразовая ссылка действует 24 часа):\nhttps://shop.example.test/checkout.html#access=" . $createdToken . "\n\nУсловия возврата: https://shop.example.test/returns.html\n\nЭто сообщение о заказе, не рекламная рассылка и не кассовый чек. Не передавайте ссылку на заказ другим людям.\n";
 notification_verify($messages[0]['body'] === $expectedCustomer, 'Adding fulfillment information for the shop leaves the complete customer template unchanged.');
+$contactOrder = $order;
+foreach (['telegram' => 'Telegram', 'whatsapp' => 'WhatsApp', 'max' => 'MAX', 'phone' => 'Телефон', 'email' => 'Электронная почта'] as $method => $label) {
+    $contactOrder['customer_json'] = json_encode(['name' => 'Иван Тестов', 'contactMethod' => $method, 'contactValue' => 'preferred-contact@example.test'], JSON_THROW_ON_ERROR);
+    $contactMail = mahara_order_mail_message(['audience' => 'shop', 'event' => 'order_created'], $contactOrder);
+    notification_verify(str_contains($contactMail['body'], 'Удобный способ связи: ' . $label . ' — preferred-contact@example.test'), 'The shop receives the selected contact method and its persisted value: ' . $method);
+}
+$contactOrder['customer_json'] = json_encode(['contactMethod' => 'telegram', 'contactValue' => "@preferred\r\nПодмена\u{202e}"], JSON_THROW_ON_ERROR);
+$contactMail = mahara_order_mail_message(['audience' => 'shop', 'event' => 'order_created'], $contactOrder);
+notification_verify(str_contains($contactMail['body'], 'Telegram — @preferred  Подмена') && !str_contains($contactMail['body'], "\nПодмена") && !str_contains($contactMail['body'], "\u{202e}"), 'Preferred contacts cannot insert control characters or extra message lines.');
+$contactOrder['customer_json'] = json_encode(['contactMethod' => 'unknown', 'contactValue' => 'must-not-render'], JSON_THROW_ON_ERROR);
+notification_verify(!str_contains(mahara_order_mail_message(['audience' => 'shop', 'event' => 'order_created'], $contactOrder)['body'], 'must-not-render'), 'Unknown legacy contact methods are omitted.');
 $unsafeShop = $order;
 $unsafeShop['customer_json'] = json_encode(['name' => "Имя\r\nПодмена" . str_repeat('Я', 200), 'phone' => ['invalid']], JSON_THROW_ON_ERROR);
 $unsafeShop['delivery_json'] = json_encode(['city' => "Москва\x00\t", 'point' => ['invalid'], 'address' => str_repeat('А', 600) . 'TAIL', 'label' => "ПВЗ\u{2028}Название"], JSON_THROW_ON_ERROR);

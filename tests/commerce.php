@@ -83,7 +83,7 @@ function commerce_request(array $items, string $quoteId): array {
     return [
         'requestId' => commerce_uuid(), 'items' => $items,
         'expectedTotalAmount' => mahara_payments_quote($items)['totalAmount'],
-        'customer' => ['name' => 'Покупатель', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'],
+        'customer' => ['firstName' => 'Иван', 'lastName' => 'Покупатель', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'],
         'delivery' => ['city' => 'Поддельный город', 'point' => 'FAKE1', 'address' => 'Поддельный адрес', 'quoteId' => $quoteId],
         'acceptedTerms' => true,
     ];

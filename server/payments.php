@@ -390,6 +390,38 @@ function mahara_payments_receipt(array $row): array {
     return $receipt;
 }
 
+function mahara_payments_customer(mixed $input, bool $legacyRetry = false): array {
+    if ($legacyRetry) {
+        mahara_object($input, ['name', 'email', 'phone'], 'Покупатель');
+        $customer = ['name' => mahara_text($input['name'], 'Имя', 150, true)];
+    } else {
+        if (is_array($input) && !array_is_list($input)) $input += ['contactMethod' => '', 'contactValue' => ''];
+        mahara_object($input, ['firstName', 'lastName', 'email', 'phone', 'contactMethod', 'contactValue'], 'Покупатель');
+        $customer = [];
+        foreach (['firstName' => 'Имя', 'lastName' => 'Фамилия'] as $key => $label) {
+            $value = mahara_text($input[$key], $label, 70, true);
+            if (preg_match('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u', $input[$key]) || !preg_match('/\p{L}/u', $value) || !preg_match('/^[\p{L}\p{M} \'’ʼ\-]+$/uD', $value)) mahara_fail($label . ': используйте буквы, пробел, дефис или апостроф.');
+            $customer[$key] = $value;
+        }
+        $customer['name'] = $customer['firstName'] . ' ' . $customer['lastName'];
+    }
+    $customer['email'] = mahara_text($input['email'], 'E-mail', 64, true);
+    $customer['phone'] = mahara_text($input['phone'], 'Телефон', 24, true);
+    if (!filter_var($customer['email'], FILTER_VALIDATE_EMAIL)) mahara_fail('Проверьте e-mail для чека.');
+    $customer['phone'] = preg_replace('/[\s()-]/', '', $customer['phone']);
+    if (preg_match('/^8[0-9]{10}$/D', $customer['phone'])) $customer['phone'] = '+7' . substr($customer['phone'], 1);
+    if (!preg_match('/^\+[1-9][0-9]{9,14}$/D', $customer['phone'])) mahara_fail('Проверьте телефон, включая код страны.');
+    if (!$legacyRetry) {
+        $method = mahara_text($input['contactMethod'], 'Способ связи', 20);
+        $value = mahara_text($input['contactValue'], 'Контакт для связи', 254);
+        if (!in_array($input['contactMethod'], ['', 'telegram', 'whatsapp', 'max', 'phone', 'email'], true)) mahara_fail('Выберите способ связи из списка.');
+        if (preg_match('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]/u', $input['contactValue'])) mahara_fail('Контакт для связи: укажите текст в одну строку без разметки.');
+        if (($method === '') !== ($value === '')) mahara_fail('Выберите способ связи и укажите контакт либо оставьте оба поля пустыми.');
+        $customer['contactMethod'] = $method; $customer['contactValue'] = $value;
+    }
+    return $customer;
+}
+
 function mahara_payments_create(mixed $input, ?bool &$orderNotCreated = null): array {
     $orderNotCreated = false;
     mahara_object($input, ['requestId', 'items', 'customer', 'delivery', 'acceptedTerms', 'expectedTotalAmount'], 'Заказ');
@@ -397,12 +429,17 @@ function mahara_payments_create(mixed $input, ?bool &$orderNotCreated = null): a
     if ($input['acceptedTerms'] !== true) mahara_fail('Подтвердите условия заказа.');
     $expected = mahara_integer($input['expectedTotalAmount'], 1000, 1000000000, 'Сумма заказа');
     $items = mahara_payments_items($input['items']);
-    mahara_object($input['customer'], ['name', 'email', 'phone'], 'Покупатель');
-    $customer = ['name' => mahara_text($input['customer']['name'], 'Имя', 150, true), 'email' => mahara_text($input['customer']['email'], 'E-mail', 64, true), 'phone' => mahara_text($input['customer']['phone'], 'Телефон', 24, true)];
-    if (!filter_var($customer['email'], FILTER_VALIDATE_EMAIL)) mahara_fail('Проверьте e-mail для чека.');
-    $customer['phone'] = preg_replace('/[\s()-]/', '', $customer['phone']);
-    if (preg_match('/^8[0-9]{10}$/D', $customer['phone'])) $customer['phone'] = '+7' . substr($customer['phone'], 1);
-    if (!preg_match('/^\+[1-9][0-9]{9,14}$/D', $customer['phone'])) mahara_fail('Проверьте телефон, включая код страны.');
+    $previous = null; $legacyRetry = false;
+    if (is_array($input['customer']) && array_key_exists('name', $input['customer']) && !array_key_exists('firstName', $input['customer']) && !array_key_exists('lastName', $input['customer'])) {
+        mahara_payments_schema();
+        $previous = mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
+        $storedCustomer = $previous ? json_decode($previous['customer_json'], true, 64, JSON_THROW_ON_ERROR) : null;
+        // Only a retry of an existing legacy order may use the former schema.
+        // Its complete canonical payload is still compared below before recovery.
+        if (!is_array($storedCustomer) || !isset($storedCustomer['name']) || array_key_exists('firstName', $storedCustomer) || array_key_exists('lastName', $storedCustomer)) mahara_fail('Укажите имя и фамилию отдельно. Обновите страницу оформления заказа.');
+        $legacyRetry = true;
+    }
+    $customer = mahara_payments_customer($input['customer'], $legacyRetry);
     $receiver = mahara_payments_config()['delivery_mode'] === 'cdek_receiver';
     mahara_object($input['delivery'], $receiver ? ['city', 'point', 'address', 'quoteId'] : ['city', 'point', 'address'], 'Доставка');
     $delivery = ['city' => mahara_text($input['delivery']['city'], 'Город', 150, true), 'point' => mahara_text($input['delivery']['point'], 'Пункт выдачи', 250), 'address' => mahara_text($input['delivery']['address'], 'Адрес', 500)];
@@ -410,7 +447,7 @@ function mahara_payments_create(mixed $input, ?bool &$orderNotCreated = null): a
     if ($delivery['point'] === '' && $delivery['address'] === '') mahara_fail('Укажите пункт выдачи или адрес доставки.');
     $payload = json_encode([$items, $customer, $delivery, $expected], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
     mahara_payments_schema();
-    $previous = mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
+    $previous = $previous ?: mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
     if ($previous) {
         if (!hash_equals($previous['request_payload'], $payload)) throw new MaharaHttpError(409, 'Идентификатор заказа уже использован с другими данными.');
         $row = mahara_payments_reconcile($previous['id']);

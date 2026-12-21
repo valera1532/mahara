@@ -10,7 +10,7 @@
   <link rel="icon" href="/assets/icons/favicon.svg?v=20261019-1" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20261019-1" />
   <link rel="stylesheet" href="/checkout.css?v=20261015-1" />
-  <script defer src="/checkout.js?v=20261014-2"></script>
+  <script defer src="/checkout.js?v=contacts-1"></script>
 </head>
 <body class="page-checkout">
   <a class="skip-link" href="#main-content">Перейти к оформлению</a>
@@ -46,10 +46,13 @@
       <form class="checkout-form" data-checkout-form>
         <fieldset class="checkout-section">
           <legend><span>01</span> Контакты</legend>
-          <p class="checkout-section__note">Оформление без регистрации. Электронная почта нужна для чека.</p>
+          <p class="checkout-section__note">Оформление без регистрации. Имя и фамилия получателя нужны для доставки СДЭК, электронная почта — для чека.</p>
           <div class="checkout-fields">
-            <label class="checkout-field checkout-field--wide" for="customer-name">Имя и фамилия
-              <input id="customer-name" name="name" autocomplete="name" maxlength="120" required placeholder="Как к вам обращаться" />
+            <label class="checkout-field" for="customer-first-name">Имя
+              <input id="customer-first-name" name="firstName" autocomplete="given-name" maxlength="70" required placeholder="Имя получателя" />
+            </label>
+            <label class="checkout-field" for="customer-last-name">Фамилия
+              <input id="customer-last-name" name="lastName" autocomplete="family-name" maxlength="70" required placeholder="Фамилия получателя" />
             </label>
             <label class="checkout-field" for="customer-phone">Телефон
               <input id="customer-phone" name="phone" type="tel" autocomplete="tel" inputmode="tel" maxlength="24" required placeholder="+7 999 123-45-67" aria-describedby="phone-help" />
@@ -57,6 +60,22 @@
             </label>
             <label class="checkout-field" for="customer-email">Электронная почта
               <input id="customer-email" name="email" type="email" autocomplete="email" maxlength="64" required placeholder="you@example.ru" />
+            </label>
+            <label class="checkout-field checkout-field--wide" for="customer-contact-method">Предпочитаемый способ связи (необязательно)
+              <select id="customer-contact-method" name="contactMethod" aria-describedby="contact-method-help">
+                <option value="">Любой способ</option>
+                <option value="telegram">Telegram</option>
+                <option value="whatsapp">WhatsApp</option>
+                <option value="max">MAX</option>
+                <option value="phone">Телефон</option>
+                <option value="email">Email</option>
+              </select>
+              <small id="contact-method-help">Можно оставить без выбора — свяжемся по телефону или электронной почте.</small>
+            </label>
+            <label class="checkout-field checkout-field--wide" for="customer-contact-value" data-contact-field hidden>
+              <span data-contact-label>Контакт для связи</span>
+              <input id="customer-contact-value" name="contactValue" maxlength="254" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="contact-value-help" disabled />
+              <small id="contact-value-help"></small>
             </label>
           </div>
         </fieldset>

@@ -40,7 +40,8 @@ function order() {
 }
 
 async function fill(page) {
-  await page.locator('#customer-name').fill('Иван Тестов');
+  await page.locator('#customer-first-name').fill('Иван');
+  await page.locator('#customer-last-name').fill('Тестов');
   await page.locator('#customer-phone').fill('+7 999 123-45-67');
   await page.locator('#customer-email').fill('customer@example.ru');
   await page.locator('#delivery-city').fill('Москва');
@@ -124,6 +125,107 @@ async function run() {
       await route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) }).catch(error => { if (pathname !== '/api/shipping/cities') throw error; });
     };
     await context.route('**/api/**', routeApi);
+
+    const contactContext = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
+    const contactRequests = []; const contactErrors = [];
+    try {
+      await contactContext.route('**/api/**', async route => {
+        if (new URL(route.request().url()).pathname !== '/api/checkout/orders' || route.request().method() !== 'POST') return routeApi(route);
+        contactRequests.push(route.request().postDataJSON());
+        return route.fulfill({ status: 422, contentType: 'application/json', body: JSON.stringify({ error: 'Тест: заказ не создан.', orderNotCreated: true }) });
+      });
+      await contactContext.addInitScript(items => localStorage.setItem('maharaCart', JSON.stringify(items)), cart);
+      const contactPage = await contactContext.newPage();
+      contactPage.on('pageerror', error => contactErrors.push(error.message));
+      await contactPage.goto(`${origin}/checkout.html`); await ready(contactPage); await fill(contactPage);
+      const firstName = contactPage.locator('#customer-first-name'); const lastName = contactPage.locator('#customer-last-name');
+      const method = contactPage.locator('#customer-contact-method'); const value = contactPage.locator('#customer-contact-value');
+      const submit = contactPage.locator('[data-submit]');
+      equal(await firstName.getAttribute('autocomplete'), 'given-name', 'First name supports separate browser autofill');
+      equal(await lastName.getAttribute('autocomplete'), 'family-name', 'Last name supports separate browser autofill');
+      for (const [field, validValue] of [[firstName, 'Иван'], [lastName, 'Тестов']]) {
+        equal(await field.getAttribute('maxlength'), '70', 'Recipient name fields use the agreed 70-character limit');
+        await field.fill(''); await submit.click();
+        check(await field.evaluate(node => node.validity.valueMissing), 'Each recipient name is independently required');
+        equal(contactRequests.length, 0, 'Missing recipient names never submit an order');
+        await field.fill(validValue);
+      }
+      for (const invalid of ['---', 'Иван2', '<Иван>', 'И\u200bван', 'И'.repeat(71)]) {
+        await firstName.evaluate((node, text) => { node.value = text; node.dispatchEvent(new Event('input', { bubbles: true })); }, invalid);
+        await submit.click();
+        check(await firstName.evaluate(node => !node.validity.valid), 'Malformed or oversized recipient names are rejected before checkout');
+        equal(contactRequests.length, 0, 'Invalid recipient names send no order request');
+      }
+      await firstName.fill('李'); await lastName.fill('О’Нил');
+      equal(await method.inputValue(), '', 'Preferred contact defaults to no preference');
+      check(await value.isHidden() && await value.isDisabled(), 'No preference requires no additional contact');
+      const sendContact = async (expectedMethod, expectedValue) => {
+        const previousCount = contactRequests.length;
+        await submit.click(); await contactPage.locator('[data-error]').filter({ hasText: 'Тест: заказ не создан.' }).waitFor();
+        equal(contactRequests.length, previousCount + 1, 'Valid customer details submit exactly one request');
+        equal(contactRequests.at(-1).customer, { firstName: '李', lastName: 'О’Нил', email: 'customer@example.ru', phone: await contactPage.locator('#customer-phone').inputValue(), contactMethod: expectedMethod, contactValue: expectedValue }, 'Checkout submits only separate names and the selected preferred contact');
+        equal(await method.inputValue(), expectedMethod, 'A proven rejection restores the preferred contact method');
+        if (['telegram', 'whatsapp', 'max'].includes(expectedMethod)) equal(await value.inputValue(), expectedValue, 'A proven rejection restores the messenger contact');
+      };
+      await sendContact('', '');
+      await method.selectOption('telegram');
+      check(await value.isVisible() && await value.evaluate(node => node.required), 'Selecting a messenger reveals a required contact field');
+      await submit.click(); equal(contactRequests.length, 1, 'An empty messenger contact cannot submit');
+      for (const invalid of ['   ', '<script>', 'user\u200bname', 'a'.repeat(255)]) {
+        await value.evaluate((node, text) => { node.value = text; node.dispatchEvent(new Event('input', { bubbles: true })); }, invalid);
+        await submit.click();
+        check(await value.evaluate(node => !node.validity.valid), 'Invalid messenger contact is rejected before checkout');
+        equal(contactRequests.length, 1, 'Invalid messenger contact sends no order request');
+      }
+      for (const [selected, entered] of [['telegram', '@recipient_test'], ['whatsapp', '+7 999 765-43-21'], ['max', 'https://max.ru/example-recipient']]) {
+        await method.selectOption(selected); await value.fill(entered);
+        await sendContact(selected, entered);
+      }
+      await method.selectOption('phone');
+      check(await value.isHidden() && await value.isDisabled(), 'Phone preference uses the primary field without a second input');
+      check((await contactPage.locator('#contact-method-help').textContent()).includes('телефон, указанный выше'), 'Phone preference explains its source');
+      await contactPage.locator('#customer-phone').fill('+7 999 111-22-33');
+      await sendContact('phone', '+7 999 111-22-33');
+      await method.selectOption('email'); await sendContact('email', 'customer@example.ru');
+      await method.selectOption(''); await sendContact('', '');
+      await method.selectOption('telegram');
+      equal(await value.inputValue(), '', 'Changing channels never carries a stale contact into another messenger');
+      for (const width of [390, 320]) {
+        await contactPage.setViewportSize({ width, height: 844 });
+        check(await contactPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${width}px: preferred contact fields fit the mobile viewport`);
+      }
+      await value.fill('@recipient_test');
+      for (const width of [1440, 390, 320]) {
+        await contactPage.setViewportSize({ width, height: 1050 });
+        await contactPage.locator('.checkout-section').first().screenshot({ path: path.join(previewDirectory, `contacts-${width}.png`), animations: 'disabled' });
+      }
+      equal(contactErrors, [], 'Contact selection, validation and rejected-request recovery have no browser errors');
+    } finally { await contactContext.close(); }
+
+    const legacyContext = await browser.newContext();
+    const legacyRequests = []; const legacyErrors = [];
+    const legacyBody = JSON.stringify({ requestId: '11111111-2222-4333-8444-555555555555', items: cart, customer: { name: 'Иван Тестов', email: 'legacy@example.ru', phone: '+79991234567' }, delivery: { city: point.city, point: point.code, address: point.address, quoteId: 'legacy-expired-quote' }, acceptedTerms: true, expectedTotalAmount: fixture.unitAmount }, null, 2);
+    try {
+      await legacyContext.route('**/api/**', async route => {
+        if (new URL(route.request().url()).pathname !== '/api/checkout/orders' || route.request().method() !== 'POST') return routeApi(route);
+        legacyRequests.push(route.request().postData());
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ ...order(), accessToken: token }) });
+      });
+      await legacyContext.addInitScript(({ items, payload }) => {
+        localStorage.setItem('maharaCart', JSON.stringify(items));
+        sessionStorage.setItem('maharaCheckoutAttempt', JSON.stringify({ version: 1, payload }));
+      }, { items: cart, payload: legacyBody });
+      const legacyPage = await legacyContext.newPage();
+      legacyPage.on('pageerror', error => legacyErrors.push(error.message));
+      await legacyPage.goto(`${origin}/checkout.html`); await legacyPage.locator('[data-order]').waitFor({ state: 'visible' });
+      equal(legacyRequests, [legacyBody], 'An uncertain legacy name-only attempt replays exactly once with its original bytes');
+      check(await legacyPage.locator('[data-checkout]').isHidden(), 'Recovering an existing legacy order never asks for new recipient fields');
+      equal(await legacyPage.evaluate(() => sessionStorage.getItem('maharaCheckoutAttempt')), null, 'Successful legacy recovery clears the pending attempt after storing access');
+      equal(await legacyPage.evaluate(() => JSON.parse(sessionStorage.getItem('maharaCheckoutOrder:local-order-1'))), { token, items: cart, cleared: false }, 'Legacy recovery retains the existing order access and original purchased items');
+      equal(await legacyPage.evaluate(() => JSON.parse(localStorage.getItem('maharaCart'))), cart, 'A pending legacy order does not clear or recreate the cart');
+      equal(legacyErrors, [], 'Legacy pending recovery has no browser runtime errors after splitting recipient names');
+    } finally { await legacyContext.close(); }
+
     await page.goto(`${origin}/checkout.html`);
     await page.locator('[data-empty]').waitFor({ state: 'visible' });
     check(await page.locator('[data-checkout]').isHidden(), 'Empty cart cannot submit a payment');
@@ -520,7 +622,8 @@ async function run() {
       await rejectedPage.locator('[data-error]').filter({ hasText: 'Расчёт доставки устарел' }).waitFor();
       equal(rejectedRequests[2], rejectedRequests[0], 'Expired-quote rejection is obtained by replaying the original payload after reload');
       equal(await rejectedPage.evaluate(() => sessionStorage.getItem('maharaCheckoutAttempt')), null, 'A proved pre-INSERT rejection releases the attempt');
-      equal(await rejectedPage.locator('#customer-name').inputValue(), 'Иван Тестов', 'Rejected recovery restores the entered name');
+      equal(await rejectedPage.locator('#customer-first-name').inputValue(), 'Иван', 'Rejected recovery restores the entered first name');
+      equal(await rejectedPage.locator('#customer-last-name').inputValue(), 'Тестов', 'Rejected recovery restores the entered last name');
       equal(await rejectedPage.locator('#customer-email').inputValue(), 'customer@example.ru', 'Rejected recovery restores the entered email');
       equal(await rejectedPage.locator('#customer-phone').inputValue(), '+7 999 123-45-67', 'Rejected recovery restores the entered phone');
       equal(await rejectedPage.evaluate(() => JSON.parse(localStorage.getItem('maharaCart'))), cart, 'A proved rejection preserves the cart');

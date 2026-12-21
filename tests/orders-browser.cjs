@@ -15,7 +15,7 @@ let checks = 0;
 const check = (condition, message) => { checks += 1; assert.ok(condition, message); };
 const equal = (actual, expected, message) => { checks += 1; assert.deepEqual(actual, expected, message); };
 const fixture = { authorized: false, orderReads: 0, writes: [], failRefund: false, holdRefund: false, releaseRefund: null, orders: [
-  { id: paidId, number: 'MH-20261010-0001', status: 'paid', createdAt: '2026-10-10T09:30:00Z', totalAmount: 1690000, deliveryAmount: 0, currency: 'RUB', customer: { name: `Иван ${malicious}`, email: 'customer@example.ru', phone: '+79991234567' }, delivery: { city: 'Москва', point: 'MSK1', address: `Тестовая улица, 1 ${malicious}`, shippingAmount: 36000 }, items: [{ id: 'hoodie-black', title: `Худи ${malicious}`, size: 'M', qty: 1, unitAmount: 1690000, amount: 1690000 }], fulfillmentStatus: 'processing', trackingNumber: '' },
+  { id: paidId, number: 'MH-20261010-0001', status: 'paid', createdAt: '2026-10-10T09:30:00Z', totalAmount: 1690000, deliveryAmount: 0, currency: 'RUB', customer: { name: `Иван ${malicious}`, email: 'customer@example.ru', phone: '+79991234567', contactMethod: 'telegram', contactValue: `@preferred ${malicious}` }, delivery: { city: 'Москва', point: 'MSK1', address: `Тестовая улица, 1 ${malicious}`, shippingAmount: 36000 }, items: [{ id: 'hoodie-black', title: `Худи ${malicious}`, size: 'M', qty: 1, unitAmount: 1690000, amount: 1690000 }], fulfillmentStatus: 'processing', trackingNumber: '' },
   { id: 'b'.repeat(32), number: 'MH-20261010-0002', status: 'payment_pending', totalAmount: 690000, createdAt: '2026-10-10T10:00:00Z', customer: { name: 'Мария Покупатель', email: 'maria@example.ru', phone: '+79990000001' }, delivery: { city: 'Казань', point: 'KZN1', address: 'Тестовая, 2' }, items: [{ id: 'tee-black', title: 'Футболка MAHARA', size: 'L', qty: 1, unitAmount: 690000, amount: 690000 }] },
   { id: 'c'.repeat(32), number: 'MH-20261010-0003', status: 'refunded', totalAmount: 790000, createdAt: '2026-10-10T10:15:00Z', customer: { name: 'Пётр Возвратов' }, delivery: {}, items: [] },
   { id: 'd'.repeat(32), number: 'MH-20261010-0004', status: 'expired', totalAmount: 1690000, createdAt: '2026-10-10T10:30:00Z', customer: { name: 'Алексей Тестов' }, delivery: {}, items: [] },
@@ -71,6 +71,8 @@ async function run() {
     equal(await page.locator('[data-orders] details').count(), 4, 'Authenticated administrator sees server order list');
     await card(page).locator('summary').click();
     check((await card(page).textContent()).includes(malicious), 'Customer, address and item markup remain readable text');
+    check((await card(page).textContent()).includes(`Удобный способ связи: Telegram — @preferred ${malicious}`), 'The owner sees the selected contact and its actual value as plain text');
+    check(!(await page.locator('[data-order-id="' + 'b'.repeat(32) + '"]').textContent()).includes('Удобный способ связи'), 'Legacy orders do not invent a preferred contact');
     equal(await card(page).locator('img,script,svg').count(), 0, 'Untrusted order text never becomes active HTML');
     equal(await page.evaluate(() => window.ordersXss), undefined, 'Order fields cannot execute injected scripts');
     check((await card(page).locator('.orders-card__details').textContent()).includes('360'), 'CDEK estimate is displayed in delivery details');

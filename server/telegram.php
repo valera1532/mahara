@@ -149,6 +149,14 @@ function mahara_telegram_bounded_text(mixed $value, int $bytes): string {
     return $text . '…';
 }
 
+function mahara_order_contact_text(array $customer): string {
+    $labels = ['telegram' => 'Telegram', 'whatsapp' => 'WhatsApp', 'max' => 'MAX', 'phone' => 'Телефон', 'email' => 'Электронная почта'];
+    $method = $customer['contactMethod'] ?? null;
+    if (!is_string($method) || !isset($labels[$method])) return '';
+    $value = mahara_telegram_bounded_text($customer['contactValue'] ?? null, 512);
+    return $value === '' ? '' : $labels[$method] . ' — ' . $value;
+}
+
 function mahara_telegram_message(array $job, array $row): string {
     $labels = ['order_created' => 'Заказ создан', 'payment_paid' => 'Оплата подтверждена', 'refund_completed' => 'Возврат денег подтверждён', 'order_shipped' => 'Заказ передан в доставку', 'order_completed' => 'Заказ завершён', 'order_tracking_updated' => 'Номер отправления обновлён'];
     $statuses = ['payment_pending' => 'ожидает оплаты', 'paid' => 'оплачен', 'refund_pending' => 'возврат в обработке', 'refunded' => 'деньги возвращены', 'partial_refunded' => 'частичный возврат', 'canceled' => 'отменён', 'expired' => 'срок оплаты истёк', 'failed' => 'ошибка оплаты'];
@@ -166,8 +174,10 @@ function mahara_telegram_message(array $job, array $row): string {
         $records[$key] = is_array($record) && !array_is_list($record) ? $record : [];
     }
     $customer = $records['customer']; $delivery = $records['delivery'];
-    $details = "\nПолучатель: " . (mahara_telegram_bounded_text($customer['name'] ?? null, 240) ?: 'не указан');
+    $details = "\nПолучатель: " . (mahara_telegram_bounded_text($customer['name'] ?? null, 600) ?: 'не указан');
     $details .= "\nТелефон получателя: " . (mahara_telegram_bounded_text($customer['phone'] ?? null, 40) ?: 'не указан');
+    $contact = mahara_order_contact_text($customer);
+    if ($contact !== '') $details .= "\nУдобный способ связи: " . $contact;
     $details .= "\nГород доставки: " . (mahara_telegram_bounded_text($delivery['city'] ?? null, 240) ?: 'не указан');
     $point = mahara_telegram_bounded_text($delivery['point'] ?? null, 100);
     if ($point !== '') $details .= (is_string($delivery['quoteId'] ?? null) && $delivery['quoteId'] !== '' ? "\nПВЗ СДЭК (код): " : "\nПункт выдачи: ") . $point;

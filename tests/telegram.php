@@ -122,6 +122,17 @@ telegram_verify(str_contains($message['text'], 'Заказ создан') && str
 telegram_verify(str_contains($message['text'], '/orders.html?q=MH-FIXTURE-1') && !str_contains($message['text'], 'FIXTURE-TRACK-1'), 'Admin search link is authenticated and unrelated events omit tracking.');
 telegram_verify(str_contains($message['text'], 'Получатель: PRIVATE-CUSTOMER-NAME') && str_contains($message['text'], 'Телефон получателя: +79990000000'), 'The owner alert includes the actual recipient name and phone.');
 telegram_verify(str_contains($message['text'], 'Город доставки: PRIVATE-CUSTOMER-CITY') && str_contains($message['text'], 'ПВЗ СДЭК (код): PRIVATE-PICKUP') && str_contains($message['text'], 'Адрес ПВЗ / доставки: PRIVATE-CUSTOMER-ADDRESS'), 'The owner alert includes the persisted destination city, pickup code and address.');
+$contactOrder = $order + ['fulfillment_status' => 'processing'];
+foreach (['telegram' => 'Telegram', 'whatsapp' => 'WhatsApp', 'max' => 'MAX', 'phone' => 'Телефон', 'email' => 'Электронная почта'] as $method => $label) {
+    $contactOrder['customer_json'] = json_encode(['name' => 'Иван Тестов', 'contactMethod' => $method, 'contactValue' => 'preferred-contact@example.test'], JSON_THROW_ON_ERROR);
+    $contactText = mahara_telegram_message(['event' => 'order_created'], $contactOrder);
+    telegram_verify(str_contains($contactText, 'Удобный способ связи: ' . $label . ' — preferred-contact@example.test'), 'Owner alerts include the explicitly selected contact: ' . $method);
+}
+$contactOrder['customer_json'] = json_encode(['contactMethod' => 'telegram', 'contactValue' => "@preferred\r\nПодмена\u{202e}"], JSON_THROW_ON_ERROR);
+$contactText = mahara_telegram_message(['event' => 'order_created'], $contactOrder);
+telegram_verify(str_contains($contactText, 'Telegram — @preferred  Подмена') && !str_contains($contactText, "\nПодмена") && !str_contains($contactText, "\u{202e}"), 'Preferred contacts cannot inject Telegram lines or formatting controls.');
+$contactOrder['customer_json'] = json_encode(['contactMethod' => 'unknown', 'contactValue' => 'must-not-render'], JSON_THROW_ON_ERROR);
+telegram_verify(!str_contains(mahara_telegram_message(['event' => 'order_created'], $contactOrder), 'must-not-render'), 'Unknown contact methods in legacy rows are ignored.');
 foreach (['PRIVATE-CUSTOMER-BEARER', 'PRIVATE-PAYMENT-URL', 'PRIVATE-QR', 'private-customer@', 'fixture-bank', 'fixture-payment', 'fixture-quote', 'checkout.html', '#access='] as $forbidden) telegram_verify(!str_contains(json_encode($message, JSON_THROW_ON_ERROR), $forbidden), 'Telegram excludes customer email, access capabilities, payment details and credentials.');
 $sent = mahara_query('SELECT * FROM order_telegram_queue')->fetch();
 telegram_verify($sent['status'] === 'sent' && $sent['lease'] === null && $sent['sent_at'] !== null, 'Delivered queue entries retain deduplication and clear the lease.');

@@ -37,6 +37,8 @@
       const body=el('div','orders-card__body'); const details=el('div','orders-card__details');
       const contact=el('section'); contact.append(el('h2','','Покупатель')); const customer=order.customer||{};
       for(const text of [customer.name,customer.phone,customer.email].filter(Boolean)) contact.append(el('p','',text));
+      const contactMethods={telegram:'Telegram',whatsapp:'WhatsApp',max:'MAX',phone:'Телефон',email:'Электронная почта'};
+      if(typeof customer.contactMethod==='string' && Object.hasOwn(contactMethods,customer.contactMethod) && typeof customer.contactValue==='string' && customer.contactValue.trim()) contact.append(el('p','',`Удобный способ связи: ${contactMethods[customer.contactMethod]} — ${customer.contactValue}`));
       const shipping=el('section'); shipping.append(el('h2','','Доставка СДЭК')); const delivery=order.delivery||{};
       for(const text of [delivery.city,delivery.point?`ПВЗ: ${delivery.point}`:'',delivery.address,delivery.label].filter(Boolean)) shipping.append(el('p','',text));
       if(Number.isSafeInteger(delivery.shippingAmount)) shipping.append(el('p','',`Расчёт доставки: ${money(delivery.shippingAmount)} — покупатель оплачивает СДЭК отдельно.`));
