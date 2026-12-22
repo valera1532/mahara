@@ -243,6 +243,10 @@ function mahara_throttle(string $key, int $limit): int {
 }
 
 function mahara_api(string $path, string $method): never {
+    if ($path === '/api/release' && in_array($method, ['GET', 'HEAD'], true) && is_file(__DIR__ . '/release.json')) {
+        $release = json_decode(file_get_contents(__DIR__ . '/release.json'), true, 8, JSON_THROW_ON_ERROR);
+        mahara_json(['commit' => $release['commit'], 'run' => $release['run'], 'attempt' => $release['attempt']]);
+    }
     require_once __DIR__ . '/merchant.php';
     require_once __DIR__ . '/availability.php';
     if ($path === '/api/catalog/availability' && in_array($method, ['GET', 'HEAD'], true)) mahara_json(mahara_catalog_availability());

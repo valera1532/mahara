@@ -1,0 +1,82 @@
+name: MAHARA REG.RU
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Check PHP platform
+        run: |
+          php -v
+          if ! php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("sqlite3") && extension_loaded("curl") && extension_loaded("dom") ? 0 : 1);'; then
+            sudo apt-get update -q
+            sudo apt-get install -y php8.3-sqlite3 php8.3-curl php8.3-xml
+          fi
+      - name: Test shop and deployment
+        run: |
+          npm test
+          for suite in deploy shipping shipping-setup payments commerce notifications telegram telegram-menu render; do
+            php "tests/$suite.php"
+          done
+      - name: Validate release layout and syntax
+        run: |
+          package=$(node tools/package-release.cjs)
+          test ! -e "$package/site/server/config.local.php"
+          test ! -e "$package/site/data"
+          find "$package/site" -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+          find "$package/site" -type f -name '*.js' -print0 | xargs -0 -n1 node --check
+
+  deploy:
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'valera1532/mahara'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: production
+      url: https://maharussia.ru
+    permissions:
+      contents: write
+    concurrency:
+      group: reg-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - name: Sign and publish current main
+        id: release
+        env:
+          REG_RELEASE_SEED: ${{ secrets.REG_RELEASE_SEED }}
+        run: bash tools/deploy/publish.sh
+      - name: Wait for REG.RU and verify production
+        if: steps.release.outputs.published == 'true'
+        run: |
+          for i in {1..36}; do
+            if curl -fsS --max-time 8 "https://maharussia.ru/api/release?check=$GITHUB_RUN_ID-$i" |
+              jq -e '.commit == env.GITHUB_SHA and (.run|tostring) == env.GITHUB_RUN_ID and (.attempt|tostring) == env.GITHUB_RUN_ATTEMPT' >/dev/null; then
+              for path in / /catalog.html /checkout.html /api/checkout/config /api/shipping/config; do
+                curl -fsS --max-time 12 "https://maharussia.ru$path" -o /dev/null
+              done
+              echo "Verified $GITHUB_SHA on maharussia.ru"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Release not confirmed. Inspect the private deployment log on REG.RU."
+          exit 1
