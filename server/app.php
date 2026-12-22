@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/analytics.php';
+
 // PHP 8.2+, PDO SQLite. All public routes are handled here or by router.php.
 const MAHARA_SECTION_FIELDS = [
     'hero' => ['eyebrow', 'title', 'subtitle', 'description', 'button', 'image', 'secondaryImage'],
@@ -345,7 +347,7 @@ function mahara_send_file(string $file, string $type, bool $cache = false, bool 
 function mahara_dispatch(): never {
     try {
     header('X-Content-Type-Options: nosniff'); header('Referrer-Policy: strict-origin-when-cross-origin'); header('X-Frame-Options: DENY');
-    header("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+    header('Content-Security-Policy: ' . mahara_content_security_policy());
     if (mahara_config()['production'] && mahara_secure_request()) header('Strict-Transport-Security: max-age=31536000');
         $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
         $raw = explode('?', $_SERVER['REQUEST_URI'] ?? '/', 2)[0];
@@ -406,7 +408,7 @@ function mahara_dispatch(): never {
             $file = mahara_safe_file($root . '/assets/vendor/swiper', basename($path));
             if ($file) mahara_send_file($file, str_ends_with($path, '.css') ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8', true);
         }
-        $publicFiles = ['styles.css', 'legal.css', 'script.js', 'catalog-data.js', 'cms-data.js', 'admin.css', 'admin.js', 'admin-login.js', 'inventory.css', 'inventory.js', 'management.css', 'checkout.css', 'checkout.js', 'orders.css', 'orders.js', 'operations.css', 'operations.js', 'product-gallery.css', 'product-gallery.js', 'robots.txt', 'sitemap.xml'];
+        $publicFiles = ['styles.css', 'legal.css', 'script.js', 'catalog-data.js', 'cms-data.js', 'admin.css', 'admin.js', 'admin-login.js', 'inventory.css', 'inventory.js', 'management.css', 'checkout.css', 'checkout.js', 'orders.css', 'orders.js', 'operations.css', 'operations.js', 'product-gallery.css', 'product-gallery.js', 'robots.txt', 'sitemap.xml', 'assets/analytics.js', 'assets/analytics.css'];
         if (in_array(ltrim($path, '/'), $publicFiles, true)) {
             $file = mahara_safe_file($root, ltrim($path, '/'));
             $types = ['css' => 'text/css; charset=utf-8', 'js' => 'application/javascript; charset=utf-8', 'txt' => 'text/plain; charset=utf-8', 'xml' => 'application/xml; charset=utf-8'];
@@ -428,10 +430,10 @@ function mahara_dispatch(): never {
             if (is_file($render)) {
                 require_once $render;
                 $html = renderPage($path, $content);
-                if (is_string($html)) { header('Content-Type: text/html; charset=utf-8'); header('Cache-Control: no-cache'); if ($method !== 'HEAD') echo $html; exit; }
+                if (is_string($html)) mahara_send_storefront($html, $method);
             }
             $file = mahara_template($path === '/' ? 'index.html' : substr($path, 1));
-            if ($file) mahara_send_file($file, 'text/html; charset=utf-8');
+            if ($file) mahara_send_storefront(file_get_contents($file), $method);
         }
         throw new MaharaHttpError(404, 'Страница не найдена.');
     } catch (MaharaHttpError $error) { mahara_json(['error' => $error->getMessage()], $error->status); }

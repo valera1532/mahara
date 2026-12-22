@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/legal-copy.php';
+require_once __DIR__ . '/analytics.php';
 
 function mahara_merchant_config(): array {
     $defaults = [
@@ -43,7 +44,8 @@ function mahara_merchant_render(string $path): ?string {
     $key = ['privacy.html' => 'privacy', 'terms.html' => 'terms', 'delivery.html' => 'delivery', 'returns.html' => 'returns', 'contacts.html' => 'contacts'][ltrim($path, '/')] ?? null;
     if (!$key) return null;
     $merchant = mahara_merchant_config();
-    $documents = mahara_legal_content($merchant);
+    $analytics = $key === 'privacy' && isset(mahara_analytics_ids(mahara_config())['yandex']);
+    $documents = mahara_legal_content($merchant, $analytics);
     if ($key === 'contacts') {
         $items = [];
         foreach (['legalName' => 'Продавец', 'taxId' => 'ИНН', 'registrationNumber' => 'ОГРН / ОГРНИП', 'address' => 'Адрес', 'email' => 'Электронная почта', 'phone' => 'Телефон'] as $field => $label) {
@@ -66,6 +68,7 @@ function mahara_merchant_render(string $path): ?string {
         }
         $body .= '</section>';
     }
+    if ($analytics) $body .= '<p><a href="/#analytics-settings">Изменить настройки статистики</a></p>';
     $version = mahara_legal_value($merchant, 'legalVersion');
     $versionHtml = $version !== '' ? '<p class="legal-version">Версия: ' . $e($version) . '</p>' : '';
     $nav = '';

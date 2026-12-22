@@ -3,6 +3,7 @@
   const $ = selector => document.querySelector(selector);
   const names = {pending:'Ожидает оплаты',payment_pending:'Ожидает оплаты',paid:'Оплачен',canceled:'Отменён',expired:'Время оплаты истекло',failed:'Ошибка оплаты',refunded:'Оплата возвращена',partial_refunded:'Частичный возврат',refund_pending:'Возврат обрабатывается'};
   const money = value => new Intl.NumberFormat('ru-RU',{style:'currency',currency:'RUB'}).format(Number(value)/100);
+  const cdekBoxes = { CARTON_BOX_S_2_KILOS:'S', CARTON_BOX_M:'M', CARTON_BOX_L_12_KILOS:'L', CARTON_BOX_XL_18_KILOS:'XL' };
   const deepLink = new URL(location.href).searchParams;
   const requestedOrder = /^[a-f0-9]{32}$/.test(deepLink.get('order') || '') ? deepLink.get('order') : null;
   let session, orders = [], refundOrder, refundRequestId, listGeneration = 0, searchTimer;
@@ -41,12 +42,25 @@
       if(typeof customer.contactMethod==='string' && Object.hasOwn(contactMethods,customer.contactMethod) && typeof customer.contactValue==='string' && customer.contactValue.trim()) contact.append(el('p','',`Удобный способ связи: ${contactMethods[customer.contactMethod]} — ${customer.contactValue}`));
       const shipping=el('section'); shipping.append(el('h2','','Доставка СДЭК')); const delivery=order.delivery||{};
       for(const text of [delivery.city,delivery.point?`ПВЗ: ${delivery.point}`:'',delivery.address,delivery.label].filter(Boolean)) shipping.append(el('p','',text));
-      if(Number.isSafeInteger(delivery.shippingAmount)) shipping.append(el('p','',`Расчёт доставки: ${money(delivery.shippingAmount)} — покупатель оплачивает СДЭК отдельно.`));
+      let mode=order.deliveryMode || delivery.deliveryMode;
+      if(!mode && (delivery.quoteId || Number.isSafeInteger(delivery.shippingAmount))) mode=order.deliveryAmount>0 ? 'cdek_prepaid' : 'cdek_receiver';
+      if(mode==='cdek_prepaid') {
+        shipping.append(el('p','',`Доставка СДЭК за ${money(order.deliveryAmount)} включена в сумму заказа.`));
+        const {packagingCode,packagingAmount}=delivery;
+        const packaged=typeof packagingCode==='string' && Object.hasOwn(cdekBoxes,packagingCode) && Number.isSafeInteger(packagingAmount) && packagingAmount>=0 && packagingAmount<=order.deliveryAmount;
+        if(packaged) shipping.append(el('p','',`В том числе коробка СДЭК ${cdekBoxes[packagingCode]} — ${money(packagingAmount)}.`));
+        if(order.status==='paid') shipping.append(el('p','','Покупатель оплатил доставку на сайте. Плательщик в СДЭК — отправитель.'));
+        if(Number.isSafeInteger(delivery.tariffCode)) shipping.append(el('p','',`Тариф СДЭК: ${delivery.tariffCode}`));
+        const box=delivery.package;
+        if(box && [box.length,box.width,box.height,box.weight].every(value=>Number.isSafeInteger(value) && value>0)) shipping.append(el('p','',`${packaged?'Посылка':'Коробка'}: ${box.length}×${box.width}×${box.height} см, ${box.weight} г`));
+      } else if(mode==='cdek_receiver') {
+        shipping.append(el('p','',Number.isSafeInteger(delivery.shippingAmount) ? `Расчёт доставки: ${money(delivery.shippingAmount)} — покупатель оплачивает СДЭК отдельно.` : 'Покупатель оплачивает СДЭК отдельно.'));
+      }
       details.append(contact,shipping); body.append(details);
       const items=el('ul','orders-items');
       for(const item of order.items||[]) { const line=el('li'); const name=el('div','',item.title||item.id); name.append(el('small','',`Размер ${item.size} · ${item.qty} шт.`)); line.append(name,el('span','',money(item.amount ?? item.unitAmount*item.qty))); items.append(line); }
       body.append(items);
-      if(order.deliveryAmount) body.append(el('p','',`Доставка: ${money(order.deliveryAmount)}`));
+      if(mode!=='cdek_prepaid' && order.deliveryAmount) body.append(el('p','',`Доставка: ${money(order.deliveryAmount)}`));
       if(order.operatorMessage) body.append(el('p','orders-review',order.operatorMessage));
       if(order.providerErrorCode) body.append(el('p','orders-card__hint',`Код ответа банка: ${order.providerErrorCode}. Сообщите его поддержке Т-Кассы.`));
       if(order.acceptance?.acceptedAt) {

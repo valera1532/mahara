@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 
-// The authenticated handler supplies only CSRF, credential presence and safe notices.
+// The authenticated handler supplies the mode, CSRF, credential presence and safe notices.
 $setupEscape = static fn(mixed $value): string => htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $setupHasSecret = ($secretPresent ?? false) === true;
 $setupNoticeType = is_array($notice ?? null) && in_array($notice['type'] ?? '', ['success', 'error', 'info'], true) ? $notice['type'] : 'info';
@@ -76,7 +76,12 @@ $setupNoticeMessage = is_array($notice ?? null) && is_string($notice['message'] 
         </div>
         <div class="cms-intro__copy">
           <p>Сохраните ключи API СДЭК, затем проверьте доступ к сервису.</p>
-          <div class="cms-publish-note">Доставку СДЭК оплачивает получатель отдельно.</div>
+          <div class="cms-publish-note"><?= match ($deliveryMode ?? 'cdek_receiver') {
+              'cdek_prepaid' => 'Покупатель оплачивает доставку вместе с товарами. При отправке плательщиком СДЭК укажите отправителя.',
+              'cdek_receiver' => 'Доставку СДЭК оплачивает получатель отдельно.',
+              'fixed' => 'В сумму заказа входит фиксированная стоимость доставки.',
+              default => 'Способ оплаты доставки не настроен.',
+          } ?></div>
         </div>
       </section>
       <?php if ($setupNoticeMessage !== ''): ?>

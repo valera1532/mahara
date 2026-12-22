@@ -15,9 +15,11 @@
   const shipping = { config: null, city: null, cities: [], cityQuery: '', activeCity: -1, points: [], filteredPoints: [], activePoint: -1, quote: null, generation: 0, searchGeneration: 0, searchController: null, pointGeneration: 0, busy: false, searchTimer: null, expiryTimer: null };
   const money = amount => new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: amount % 100 ? 2 : 0 }).format(amount / 100);
   const amountValid = value => Number.isSafeInteger(value) && value >= 0;
-  const shippingEstimated = () => shipping.config?.estimateEnabled !== false;
+  const cdekDelivery = () => ['cdek_receiver', 'cdek_prepaid'].includes(state.config?.delivery?.mode);
+  const prepaidDelivery = () => state.config?.delivery?.mode === 'cdek_prepaid';
+  const cdekBoxCodes = new Set(['CARTON_BOX_S_2_KILOS', 'CARTON_BOX_M', 'CARTON_BOX_L_12_KILOS', 'CARTON_BOX_XL_18_KILOS']);
+  const shippingEstimated = () => prepaidDelivery() || shipping.config?.estimateEnabled !== false;
   const receiverPayment = 'Оплачивается СДЭК при получении';
-  const shippingButton = (repeat = false) => shippingEstimated() ? (repeat ? 'Рассчитать ещё раз' : 'Рассчитать доставку') : (repeat ? 'Подтвердить ПВЗ ещё раз' : 'Подтвердить пункт выдачи');
   const idValid = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,100}$/.test(value);
   const hide = (selector, value = true) => { $(selector).hidden = value; };
 
@@ -100,7 +102,7 @@
     const config = state.config;
     const terms = legalUrl(config?.legal?.termsUrl);
     const privacy = legalUrl(config?.legal?.privacyUrl);
-    const shippingReady = ['fixed', 'cdek_receiver'].includes(config?.delivery?.mode);
+    const shippingReady = ['fixed', 'cdek_receiver', 'cdek_prepaid'].includes(config?.delivery?.mode);
     const available = config?.enabled === true && config.currency === 'RUB' && shippingReady && terms && privacy;
     const consent = $('[data-consent-copy]');
     consent.replaceChildren();
@@ -108,18 +110,16 @@
       consent.append('Принимаю ');
       const link = document.createElement('a');
       link.href = terms; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = 'условия заказа';
-      consent.append(link, '.');
+      consent.append(link);
     } else consent.textContent = 'Условия оформления заказа временно недоступны.';
-    const privacyCopy = $('[data-privacy-copy]');
-    privacyCopy.replaceChildren('Данные используются для оформления и исполнения заказа. ');
-    const policy = document.createElement('a');
-    policy.href = privacy || '/privacy.html'; policy.target = '_blank'; policy.rel = 'noopener noreferrer'; policy.textContent = 'Политика обработки персональных данных';
-    privacyCopy.append(policy, '.');
+    $('[data-privacy-copy] a').href = privacy || '/privacy.html';
     $('#accepted-terms').disabled = !(terms && privacy);
     const notice = $('[data-availability]');
     notice.hidden = Boolean(available);
     notice.textContent = !available && typeof config?.message === 'string' && config.message.trim() ? config.message : 'Оформление заказа временно недоступно. Пожалуйста, попробуйте позже.';
-    if (config?.delivery?.mode === 'cdek_receiver') {
+    if (prepaidDelivery()) {
+      $('[data-delivery-note]').textContent = 'Выберите город и пункт выдачи. Рассчитаем доставку СДЭК и включим её в итог заказа.';
+    } else if (config?.delivery?.mode === 'cdek_receiver') {
       $('[data-delivery-note]').textContent = shippingEstimated() ? 'Выберите город и пункт выдачи. Стоимость доставки покажем заранее; оплатить её нужно СДЭК при получении.' : 'Выберите город и пункт выдачи. Доставка оплачивается СДЭК отдельно при получении.';
       $('[data-summary-note]').textContent = 'Сейчас вы оплачиваете товары. Доставка СДЭК оплачивается отдельно при получении.';
     } else {
@@ -127,27 +127,48 @@
       $('[data-summary-note]').textContent = 'Стоимость и наличие проверяются перед оплатой.';
     }
     const receiver = config?.delivery?.mode === 'cdek_receiver';
+    const cdek = cdekDelivery();
+    $('[data-delivery-label]').textContent = cdek
+      ? (receiver && shippingEstimated() ? 'Расчёт доставки СДЭК' : 'Доставка СДЭК')
+      : (config?.delivery?.label || 'Доставка СДЭК');
     $('[data-total-label]').textContent = receiver ? 'К оплате сейчас' : 'Итого к оплате';
     hide('[data-shipping-disclaimer]', !receiver || !shippingEstimated());
-    $('[data-calculate-shipping]').textContent = shippingButton();
-    hide('[data-shipping-picker]', !receiver); hide('[data-manual-point]', receiver); hide('[data-manual-address]', receiver);
-    for (const selector of ['#delivery-point', '#delivery-address']) { $(selector).required = !receiver; $(selector).disabled = receiver; }
-    $('#delivery-city').disabled = receiver && shipping.config?.enabled !== true;
-    $('#delivery-city').autocomplete = receiver ? 'off' : 'address-level2';
+    hide('[data-shipping-picker]', !cdek); hide('[data-manual-point]', cdek); hide('[data-manual-address]', cdek);
+    for (const selector of ['#delivery-point', '#delivery-address']) { $(selector).required = !cdek; $(selector).disabled = cdek; }
+    $('#delivery-city').disabled = cdek && shipping.config?.enabled !== true;
+    $('#delivery-city').autocomplete = cdek ? 'off' : 'address-level2';
     for (const [attribute, value] of [['role', 'combobox'], ['aria-autocomplete', 'list'], ['aria-controls', 'shipping-city-list'], ['aria-expanded', 'false']]) {
-      if (receiver) $('#delivery-city').setAttribute(attribute, value);
+      if (cdek) $('#delivery-city').setAttribute(attribute, value);
       else $('#delivery-city').removeAttribute(attribute);
     }
-    $('#city-help').textContent = receiver ? 'Введите название города, посёлка или станицы и выберите подсказку.' : 'Укажите населённый пункт доставки.';
-    if (receiver && shipping.config?.enabled !== true) shippingMessage(shippingEstimated() ? 'Расчёт доставки временно недоступен. Пожалуйста, попробуйте позже.' : 'Выбор пункта выдачи временно недоступен. Пожалуйста, попробуйте позже.');
+    $('#city-help').textContent = cdek ? 'Введите название города, посёлка или станицы и выберите подсказку.' : 'Укажите населённый пункт доставки.';
+    if (cdek && shipping.config?.enabled !== true) shippingMessage(shippingEstimated() ? 'Расчёт доставки временно недоступен. Пожалуйста, попробуйте позже.' : 'Выбор пункта выдачи временно недоступен. Пожалуйста, попробуйте позже.');
     state.available = Boolean(available);
     updateSubmit();
   }
 
   function updateSubmit() {
-    $('[data-submit]').disabled = state.busy || Boolean(state.pending) || !state.available || !state.quote || !$('#accepted-terms').checked || (state.config?.delivery?.mode === 'cdek_receiver' && !shippingValid());
-    $('[data-submit-label]').textContent = state.busy ? 'Создаём заказ…' : !state.pending && state.config?.enabled === false ? 'Оплата через СБП недоступна' : state.quote ? `Оплатить ${money(state.quote.totalAmount)} через СБП` : 'Оплатить через СБП';
+    const total = payableTotal();
+    $('[data-submit]').disabled = state.busy || Boolean(state.pending) || !state.available || total === null || !$('#accepted-terms').checked || (cdekDelivery() && !shippingValid());
+    $('[data-submit-label]').textContent = state.busy ? 'Создаём заказ…' : !state.pending && state.config?.enabled === false ? 'Оплата через СБП недоступна' : total !== null ? `Оплатить ${money(total)} через СБП` : 'Оплатить через СБП';
+    if (prepaidDelivery()) {
+      const delivery = total === null ? null : shipping.quote;
+      $('[data-total]').textContent = total === null ? '—' : money(total);
+      $('[data-delivery-label]').textContent = delivery ? `Доставка СДЭК · ${delivery.point.city}` : 'Доставка СДЭК';
+      $('[data-delivery-amount]').textContent = delivery ? money(state.quote.deliveryAmount) : shipping.busy ? 'Рассчитываем…' : 'Не рассчитана';
+      const note = $('[data-summary-note]');
+      note.hidden = !delivery && Boolean($('#shipping-point').value);
+      if (!delivery) note.textContent = 'Итог появится после выбора пункта выдачи.';
+      else if (delivery.packagingCode) note.textContent = `В том числе упаковка — ${money(delivery.packagingAmount)}. В пункте выдачи доплачивать не нужно.`;
+      else note.textContent = 'Доставка включена в итог. В пункте выдачи доплачивать не нужно.';
+    }
     $('[data-checkout-form]').setAttribute('aria-busy', String(state.busy));
+  }
+
+  function payableTotal() {
+    if (!state.quote || !amountValid(state.quote.totalAmount)) return null;
+    if (prepaidDelivery() && (state.quote.deliveryPending !== false || !shippingValid() || state.quote.shippingQuoteId !== shipping.quote.quoteId || state.quote.deliveryAmount !== shipping.quote.amount)) return null;
+    return state.quote.totalAmount;
   }
 
   function expiresAt(value) {
@@ -168,9 +189,10 @@
   function invalidateShipping() {
     shipping.generation += 1; shipping.quote = null; shipping.busy = false;
     clearTimeout(shipping.expiryTimer); shipping.expiryTimer = null;
-    $('[data-calculate-shipping]').disabled = false; $('[data-calculate-shipping]').textContent = shippingButton();
-    if (state.config?.delivery?.mode === 'cdek_receiver') $('[data-delivery-amount]').textContent = shippingEstimated() ? 'Не рассчитана' : receiverPayment;
-    hide('[data-shipping-period]'); updateSubmit();
+    hide('[data-shipping-retry]');
+    if (cdekDelivery()) $('[data-delivery-amount]').textContent = shippingEstimated() ? 'Не рассчитана' : receiverPayment;
+    if (cdekDelivery() && shipping.config?.enabled === true) shippingMessage('');
+    $('[data-shipping-period]').textContent = ''; hide('[data-shipping-period]'); updateSubmit();
   }
 
   function resetPoints() {
@@ -178,12 +200,11 @@
     $('#shipping-point').value = ''; closePointPicker(); $('#shipping-point-search').value = '';
     shipping.filteredPoints = []; $('[data-point-list]').replaceChildren(); updatePointDisplay();
     $('[data-point-trigger]').disabled = true;
-    $('#shipping-point').disabled = true; hide('[data-point-options]'); hide('[data-shipping-address]'); hide('[data-calculate-shipping]');
+    $('#shipping-point').disabled = true; hide('[data-point-options]');
     invalidateShipping();
   }
 
-  function updatePointDisplay() {
-    const point = shipping.points.find(item => item.code === $('#shipping-point').value);
+  function updatePointDisplay(point) {
     $('[data-point-value]').textContent = point ? point.address : 'Выберите пункт выдачи';
     $('[data-point-detail]').textContent = point ? `СДЭК · ${point.city}` : 'Найдите удобный адрес';
   }
@@ -236,7 +257,7 @@
 
   function selectPoint(point) {
     if (!shipping.points.includes(point) || String(point.cityCode) !== shipping.city || state.orderId) return;
-    $('#shipping-point').value = point.code; updatePointDisplay(); closePointPicker(true); calculateShipping();
+    $('#shipping-point').value = point.code; closePointPicker(true); calculateShipping();
   }
 
   function closeCitySuggestions(clear = false) {
@@ -311,45 +332,95 @@
     } catch (error) { if (generation === shipping.pointGeneration) shippingMessage(error.message, true); }
   }
 
+  function shippingPriceValid(result) {
+    if (!shippingEstimated()) {
+      return result.estimated === false && result.amount === null && result.tariffCode === null
+        && result.periodMin === null && result.periodMax === null;
+    }
+    if (prepaidDelivery()) {
+      if (result.estimated !== true || !Number.isInteger(result.tariffCode)
+          || result.tariffCode < 1 || !/^[a-f0-9]{48}$/.test(result.quoteId)) return false;
+      // Packaging is a breakdown of the quoted delivery amount, never a surcharge.
+      if (('packagingCode' in result || 'packagingAmount' in result)
+          && (!cdekBoxCodes.has(result.packagingCode) || !amountValid(result.packagingAmount) || result.packagingAmount > result.amount)) return false;
+    }
+    return result.estimated !== false && amountValid(result.amount) && result.amount <= 10000000
+      && Number.isInteger(result.periodMin) && Number.isInteger(result.periodMax)
+      && result.periodMin >= 0 && result.periodMax >= result.periodMin && result.periodMax <= 365;
+  }
+
+  // Renew only the current selection on an active checkout. Never start a new order here.
+  function scheduleShippingRefresh() {
+    clearTimeout(shipping.expiryTimer);
+    if (!shipping.quote || document.hidden || state.pending || state.orderId) return;
+    const remaining = expiresAt(shipping.quote.expiresAt) - Date.now();
+    if (remaining <= 0) calculateShipping();
+    else shipping.expiryTimer = setTimeout(scheduleShippingRefresh, Math.min(2147483647, remaining));
+  }
+
   async function calculateShipping() {
+    if (state.pending || state.orderId) return;
     invalidateShipping();
     const point = shipping.points.find(item => item.code === $('#shipping-point').value);
-    if (!point || !state.quote || shipping.config?.enabled !== true || state.orderId) return;
+    updatePointDisplay(point);
+    if (!point || !state.quote || shipping.config?.enabled !== true) return;
     const generation = shipping.generation;
     shipping.busy = true; updateSubmit();
-    $('[data-calculate-shipping]').disabled = true; $('[data-calculate-shipping]').textContent = shippingEstimated() ? 'Рассчитываем…' : 'Подтверждаем…';
-    $('[data-shipping-address]').textContent = `${point.city}, ${point.address}`; hide('[data-shipping-address]', false); hide('[data-calculate-shipping]', false);
     shippingMessage(shippingEstimated() ? 'Рассчитываем стоимость и срок доставки…' : 'Подтверждаем пункт выдачи…');
     try {
       const result = await api('/api/shipping/quote', { method: 'POST', body: JSON.stringify({ items: state.items, pointCode: point.code }) });
       if (generation !== shipping.generation || state.orderId) return;
       const invalidQuoteMessage = shippingEstimated() ? 'Не удалось подтвердить расчёт доставки. Повторите попытку.' : 'Не удалось подтвердить пункт выдачи. Повторите попытку.';
       if (!result || typeof result !== 'object' || Array.isArray(result)) throw new CheckoutError(invalidQuoteMessage);
-      const quoteModeValid = shippingEstimated()
-        ? result.estimated !== false && amountValid(result.amount) && Number.isInteger(result.periodMin) && Number.isInteger(result.periodMax) && result.periodMin >= 0 && result.periodMax >= result.periodMin
-        : result.estimated === false && result.amount === null && result.tariffCode === null && result.periodMin === null && result.periodMax === null;
-      if (!quoteModeValid || typeof result.quoteId !== 'string' || !result.quoteId || result.currency !== 'RUB' || result.point?.code !== point.code || String(result.point.cityCode) !== shipping.city || typeof result.point.city !== 'string' || !result.point.city.trim() || typeof result.point.address !== 'string' || !result.point.address.trim() || expiresAt(result.expiresAt) <= Date.now()) throw new CheckoutError(invalidQuoteMessage);
+      if (typeof result.quoteId !== 'string' || !result.quoteId || !shippingPriceValid(result) || result.currency !== 'RUB'
+          || result.point?.code !== point.code || String(result.point.cityCode) !== shipping.city
+          || typeof result.point.city !== 'string' || !result.point.city.trim() || typeof result.point.address !== 'string'
+          || !result.point.address.trim() || expiresAt(result.expiresAt) <= Date.now()) throw new CheckoutError(invalidQuoteMessage);
+      if (prepaidDelivery()) {
+        const quote = await api('/api/checkout/quote', { method: 'POST', body: JSON.stringify({ items: state.items, shippingQuoteId: result.quoteId }) });
+        if (generation !== shipping.generation || state.orderId) return;
+        if (expiresAt(result.expiresAt) <= Date.now()) throw new CheckoutError('Расчёт устарел. Повторите попытку.');
+        renderQuote(quote, result);
+      }
       shipping.quote = result;
-      $('[data-shipping-address]').textContent = `${result.point.city}, ${result.point.address}`;
-      $('[data-delivery-amount]').textContent = shippingEstimated() ? money(result.amount) : receiverPayment;
-      $('[data-shipping-period]').textContent = shippingEstimated() ? `Срок СДЭК: ${result.periodMin === result.periodMax ? result.periodMin : `${result.periodMin}–${result.periodMax}`} раб. дн., без дня приёмки. Доставка оплачивается при получении.` : '';
+      updatePointDisplay(result.point);
+      if (!prepaidDelivery()) $('[data-delivery-amount]').textContent = shippingEstimated() ? money(result.amount) : receiverPayment;
+      $('[data-shipping-period]').textContent = shippingEstimated() ? `Срок СДЭК: ${result.periodMin === result.periodMax ? result.periodMin : `${result.periodMin}–${result.periodMax}`} раб. дн., без дня приёмки.${prepaidDelivery() ? '' : ' Доставка оплачивается при получении.'}` : '';
       hide('[data-shipping-period]', !shippingEstimated());
-      shippingMessage(shippingEstimated() ? `Доставка — ${money(result.amount)}. Оплачивается СДЭК отдельно при получении.` : `Пункт выдачи подтверждён. ${receiverPayment}.`);
-      shipping.expiryTimer = setTimeout(() => {
-        if (shipping.quote?.quoteId !== result.quoteId) return;
-        invalidateShipping(); shippingMessage(shippingEstimated() ? 'Расчёт устарел. Рассчитайте доставку ещё раз перед оплатой.' : 'Подтверждение пункта выдачи устарело. Подтвердите ПВЗ ещё раз перед оплатой.');
-      }, Math.min(2147483647, Math.max(0, expiresAt(result.expiresAt) - Date.now())));
-    } catch (error) { if (generation === shipping.generation) shippingMessage(error.message, true); }
-    finally {
+      const deliveryLabel = prepaidDelivery() && result.packagingCode ? 'Доставка с упаковкой' : 'Доставка';
+      shippingMessage(shippingEstimated() ? `${deliveryLabel} — ${money(result.amount)}. ${prepaidDelivery() ? 'Включена в итог заказа.' : 'Оплачивается СДЭК отдельно при получении.'}` : `Пункт выдачи подтверждён. ${receiverPayment}.`);
+      scheduleShippingRefresh();
+    } catch (error) {
+      if (generation !== shipping.generation) return;
+      shippingMessage(error.message, true);
+      hide('[data-shipping-retry]', false);
+    } finally {
       // A newer request owns its loading state.
       if (generation === shipping.generation) {
-        shipping.busy = false; $('[data-calculate-shipping]').disabled = false; $('[data-calculate-shipping]').textContent = shippingButton(Boolean(shipping.quote)); updateSubmit();
+        shipping.busy = false; updateSubmit();
       }
     }
   }
 
-  function renderQuote(quote) {
-    if (!Array.isArray(quote.items) || !quote.items.length || quote.currency !== 'RUB' || ![quote.subtotalAmount, quote.deliveryAmount, quote.totalAmount].every(amountValid) || (state.config?.delivery?.mode === 'cdek_receiver' && quote.deliveryAmount !== 0) || quote.subtotalAmount + quote.deliveryAmount !== quote.totalAmount || quote.items.some(item => !item || !amountValid(item.unitAmount) || !amountValid(item.amount) || !Number.isSafeInteger(item.qty) || item.qty < 1 || item.unitAmount * item.qty !== item.amount || typeof item.title !== 'string') || quote.items.reduce((sum, item) => sum + item.amount, 0) !== quote.subtotalAmount) throw new CheckoutError('Не удалось подтвердить стоимость заказа. Попробуйте ещё раз.');
+  function quoteAmountsValid(quote, deliveryQuote) {
+    if (!quote || quote.currency !== 'RUB' || !amountValid(quote.subtotalAmount)) return false;
+    if (prepaidDelivery() && !deliveryQuote) {
+      return quote.deliveryPending === true && quote.deliveryAmount === null && quote.totalAmount === null;
+    }
+    if (!amountValid(quote.deliveryAmount) || !amountValid(quote.totalAmount)
+        || quote.subtotalAmount + quote.deliveryAmount !== quote.totalAmount) return false;
+    if (!prepaidDelivery()) return !cdekDelivery() || quote.deliveryAmount === 0;
+    return quote.deliveryPending === false && quote.shippingQuoteId === deliveryQuote.quoteId
+      && quote.deliveryAmount === deliveryQuote.amount;
+  }
+
+  function renderQuote(quote, deliveryQuote = null) {
+    if (!quoteAmountsValid(quote, deliveryQuote) || !Array.isArray(quote.items) || !quote.items.length
+        || quote.items.some(item => !item || !amountValid(item.unitAmount) || !amountValid(item.amount)
+          || !Number.isSafeInteger(item.qty) || item.qty < 1 || item.unitAmount * item.qty !== item.amount || typeof item.title !== 'string')
+        || quote.items.reduce((sum, item) => sum + item.amount, 0) !== quote.subtotalAmount) {
+      throw new CheckoutError('Не удалось подтвердить стоимость заказа. Попробуйте ещё раз.');
+    }
     const nodes = quote.items.map(item => {
       const row = document.createElement('li'); row.className = 'checkout-item';
       const picture = document.createElement('img'); picture.alt = ''; picture.width = 65; picture.height = 88;
@@ -362,29 +433,29 @@
     });
     $('[data-items]').replaceChildren(...nodes);
     $('[data-subtotal]').textContent = money(quote.subtotalAmount);
-    $('[data-delivery-label]').textContent = state.config?.delivery?.mode === 'cdek_receiver' ? (shippingEstimated() ? 'Расчёт доставки СДЭК' : 'Доставка СДЭК') : typeof state.config?.delivery?.label === 'string' ? state.config.delivery.label : 'Доставка СДЭК';
-    $('[data-delivery-amount]').textContent = state.config?.delivery?.mode === 'cdek_receiver' ? (shippingEstimated() ? (shippingValid() ? money(shipping.quote.amount) : 'Не рассчитана') : receiverPayment) : money(quote.deliveryAmount);
-    $('[data-total]').textContent = money(quote.totalAmount);
+    if (!cdekDelivery()) $('[data-delivery-amount]').textContent = money(quote.deliveryAmount);
+    if (!prepaidDelivery()) $('[data-total]').textContent = money(quote.totalAmount);
     state.quote = quote;
     updateSubmit();
   }
 
   async function refreshQuote() {
     const generation = ++state.quoteGeneration;
-    state.quote = null; invalidateShipping(); updateSubmit();
+    state.quote = null; invalidateShipping();
     const items = readCart(); state.items = items;
     hide('[data-empty]', Boolean(items.length)); hide('[data-checkout]', !items.length);
     if (!items.length) return;
     const quote = await api('/api/checkout/quote', { method: 'POST', body: JSON.stringify({ items }) });
     if (generation !== state.quoteGeneration || state.orderId) return;
     renderQuote(quote);
+    if (cdekDelivery() && $('#shipping-point').value) await calculateShipping();
   }
 
   async function initialize() {
     clearError(); hide('[data-loading]', false);
     try {
       state.config = await api('/api/checkout/config');
-      if (state.config.delivery?.mode === 'cdek_receiver') shipping.config = await api('/api/shipping/config');
+      if (cdekDelivery()) shipping.config = await api('/api/shipping/config');
       configure();
       await refreshQuote();
     } catch (error) { showError(error.message, initialize); }
@@ -425,6 +496,53 @@
     return attempt;
   }
 
+  const phoneInput = $('#customer-phone');
+
+  function formatPhone() {
+    const raw = phoneInput.value;
+    // Keep an explicit international prefix editable, including a lone "+".
+    if (/^\s*\+\s*(?:$|[0-689])/.test(raw)) return;
+    const digits = raw.replace(/\D/g, '');
+    // Removing only the prefix leaves "(...)" with all ten local digits.
+    const hasPrefix = /^[78]/.test(digits) && !/^\s*\+?\s*\(/.test(raw);
+    const local = hasPrefix ? digits.slice(1) : digits;
+    let formatted = digits ? '+7' : '';
+    if (local) formatted += ' (' + local.slice(0, 3);
+    if (local.length > 3) formatted += ') ' + local.slice(3, 6);
+    if (local.length > 6) formatted += '-' + local.slice(6, 8);
+    if (local.length > 8) formatted += '-' + local.slice(8);
+    if (raw === formatted) return;
+
+    // Keep the caret after the same digit when separators move during edits.
+    const caret = phoneInput.selectionStart;
+    phoneInput.value = formatted;
+    if (caret === raw.length || document.activeElement !== phoneInput) return;
+    let remaining = raw.slice(0, caret).replace(/\D/g, '').length + (hasPrefix ? 0 : 1);
+    let position = 0;
+    while (remaining && position < formatted.length) {
+      if (/\d/.test(formatted[position++])) remaining--;
+    }
+    phoneInput.setSelectionRange(position, position);
+  }
+
+  function preparePhoneEdit(event) {
+    const { value, selectionStart: start, selectionEnd: end } = phoneInput;
+    if (start !== end || !value.startsWith('+7')) return;
+    if (event.inputType === 'insertText' && /^\d$/.test(event.data) && value.replace(/\D/g, '').length >= 11) {
+      event.preventDefault();
+      return;
+    }
+    // Delete the adjacent digit along with its punctuation, so the mask never traps the caret.
+    if (event.inputType === 'deleteContentBackward') {
+      const previous = value.slice(0, start).match(/\d\D+$/);
+      if (value === '+7' && start === 2) phoneInput.select();
+      else if (previous && previous.index > 1) phoneInput.setSelectionRange(previous.index, start);
+    } else if (event.inputType === 'deleteContentForward') {
+      const next = value.slice(start).match(/^\D+\d/);
+      if (next) phoneInput.setSelectionRange(start, start + next[0].length);
+    }
+  }
+
   function updateContactFields() {
     const method = $('#customer-contact-method').value;
     const messenger = {
@@ -441,9 +559,9 @@
     $('#contact-method-help').textContent = method === 'phone' ? 'Используем телефон, указанный выше.' : method === 'email' ? 'Используем электронную почту, указанную выше.' : messenger ? 'Укажите удобный контакт ниже.' : 'Можно оставить без выбора — свяжемся по телефону или электронной почте.';
   }
 
-  function preferredContact() {
+  function preferredContact(phone) {
     const method = $('#customer-contact-method').value;
-    const value = method === 'phone' ? $('#customer-phone').value : method === 'email' ? $('#customer-email').value : method ? $('#customer-contact-value').value : '';
+    const value = method === 'phone' ? phone : method === 'email' ? $('#customer-email').value : method ? $('#customer-contact-value').value : '';
     return { contactMethod: method, contactValue: value.trim() };
   }
 
@@ -451,6 +569,7 @@
     $('#customer-first-name').value = body.customer.firstName || '';
     $('#customer-last-name').value = body.customer.lastName || '';
     for (const key of ['phone', 'email']) $(`#customer-${key}`).value = body.customer[key] || '';
+    formatPhone();
     $('#customer-contact-method').value = body.customer.contactMethod || '';
     updateContactFields();
     $('#customer-contact-value').value = body.customer.contactValue || '';
@@ -487,7 +606,7 @@
         try { sessionStorage.removeItem(ATTEMPT_KEY); } catch { /* No order exists for this rejected request. */ }
         state.pending = null; restoreAttemptFields(body);
         try {
-          if (state.config) { await refreshQuote(); if (state.config.delivery?.mode === 'cdek_receiver') await calculateShipping(); }
+          if (state.config) await refreshQuote();
           else await initialize();
           showError(`${error.message} Проверьте сумму, наличие и доставку перед повторным оформлением.`);
         } catch (quoteError) { showError(quoteError.message, initialize); }
@@ -507,14 +626,16 @@
     event.preventDefault();
     if (state.busy || state.pending || !state.available || !state.quote || !$('#accepted-terms').checked) return;
     const form = event.currentTarget;
-    const normalizedPhone = $('#customer-phone').value.replace(/[\s()-]/g, '');
-    $('#customer-phone').setCustomValidity(/^(?:\+[1-9][0-9]{9,14}|8[0-9]{10})$/.test(normalizedPhone) ? '' : 'Укажите телефон с кодом страны, например +7 999 123-45-67.');
+    formatPhone();
+    const normalizedPhone = phoneInput.value.replace(/[\s()-]/g, '');
+    const validPhone = normalizedPhone.startsWith('+7') ? /^\+7\d{10}$/.test(normalizedPhone) : /^\+[1-9]\d{9,14}$/.test(normalizedPhone);
+    phoneInput.setCustomValidity(validPhone ? '' : 'Проверьте номер телефона. Например, +7 (999) 123-45-67.');
     $('#customer-email').setCustomValidity($('#customer-email').value.trim().length <= 64 ? '' : 'Используйте адрес электронной почты длиной до 64 символов.');
     for (const [selector, label] of [['#customer-first-name', 'Имя'], ['#customer-last-name', 'Фамилия']]) {
       const input = $(selector); const value = input.value.trim();
       input.setCustomValidity(value && [...value].length <= 70 && /\p{L}/u.test(value) && /^[\p{L}\p{M} '’ʼ-]+$/u.test(value) ? '' : `${label}: используйте буквы, пробел, дефис или апостроф, до 70 символов.`);
     }
-    const contact = preferredContact();
+    const contact = preferredContact(normalizedPhone);
     $('#customer-contact-value').setCustomValidity(!$('#customer-contact-value').disabled && (!contact.contactValue || [...contact.contactValue].length > 254 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}<>]/u.test(contact.contactValue)) ? 'Укажите контакт в одну строку без разметки, до 254 символов.' : '');
     if (!form.reportValidity()) return;
     clearError();
@@ -524,18 +645,22 @@
         await refreshQuote(); throw new CheckoutError('Корзина изменилась. Проверьте обновлённую сумму и повторите оформление.');
       }
       if (!storageAvailable()) throw new CheckoutError('Разрешите хранение данных в браузере, чтобы сохранить доступ к оплате заказа.');
-      if (state.config.delivery?.mode === 'cdek_receiver' && !shippingValid()) throw new CheckoutError(shippingEstimated() ? 'Выберите пункт выдачи и рассчитайте доставку перед оплатой.' : 'Выберите и подтвердите пункт выдачи перед оплатой.');
+      if (cdekDelivery() && !shippingValid()) {
+        scheduleShippingRefresh();
+        throw new CheckoutError($('#shipping-point').value ? 'Дождитесь подтверждения доставки и проверьте итог заказа.' : 'Выберите пункт выдачи перед оплатой.');
+      }
+      const total = payableTotal();
+      if (total === null) throw new CheckoutError('Дождитесь расчёта итоговой суммы перед оплатой.');
       const values = new FormData(form);
-      const delivery = state.config.delivery?.mode === 'cdek_receiver'
+      const delivery = cdekDelivery()
         ? { city: shipping.quote.point.city, point: shipping.quote.point.code, address: shipping.quote.point.address, quoteId: shipping.quote.quoteId }
         : { city: values.get('city').trim(), point: values.get('point').trim(), address: values.get('address').trim() };
-      const body = { items, customer: { firstName: values.get('firstName').trim(), lastName: values.get('lastName').trim(), email: values.get('email').trim(), phone: values.get('phone').trim(), ...contact }, delivery, acceptedTerms: true, expectedTotalAmount: state.quote.totalAmount };
+      const body = { items, customer: { firstName: values.get('firstName').trim(), lastName: values.get('lastName').trim(), email: values.get('email').trim(), phone: normalizedPhone, ...contact }, delivery, acceptedTerms: true, expectedTotalAmount: total };
       if (!crypto.subtle) throw new CheckoutError('Для оплаты откройте защищённую версию сайта через HTTPS.');
       await sendAttempt(rememberAttempt(body));
     } catch (error) {
       if (error.status === 409) {
         try { await refreshQuote(); } catch (quoteError) { showError(quoteError.message); return; }
-        if (state.config?.delivery?.mode === 'cdek_receiver') await calculateShipping();
         showError(`${error.message} Проверьте обновлённую сумму и наличие перед повторной оплатой.`);
       } else showError(error.message);
     } finally { state.busy = false; updateSubmit(); }
@@ -608,6 +733,10 @@
     hide('[data-order]', false);
     $('[data-order-number]').textContent = `Заказ № ${String(order.number || order.id)}`;
     $('[data-order-amount]').textContent = money(order.totalAmount);
+    const prepaid = order.deliveryMode === 'cdek_prepaid' && amountValid(order.deliveryAmount) && order.deliveryAmount <= order.totalAmount;
+    const breakdown = $('[data-order-breakdown]');
+    breakdown.hidden = !prepaid;
+    breakdown.textContent = prepaid ? `Товары — ${money(order.totalAmount - order.deliveryAmount)}. Доставка СДЭК — ${money(order.deliveryAmount)}.` : '';
     const success = order.status === 'paid';
     const final = FINAL_STATUSES.has(order.status);
     const titles = { paid: 'Оплата получена', canceled: 'Оплата отменена', cancelled: 'Оплата отменена', expired: 'Время оплаты истекло', failed: 'Оплата не завершена', refunded: 'Возврат оформлен', partial_refunded: 'Частичный возврат оформлен', refund_pending: 'Возврат обрабатывается' };
@@ -687,10 +816,14 @@
 
   $('[data-checkout-form]').addEventListener('submit', submit);
   $('#accepted-terms').addEventListener('change', updateSubmit);
+  phoneInput.addEventListener('beforeinput', preparePhoneEdit);
+  phoneInput.addEventListener('input', event => { if (!event.isComposing) formatPhone(); });
+  phoneInput.addEventListener('change', formatPhone);
+  window.addEventListener('pageshow', formatPhone);
   for (const selector of ['#customer-first-name', '#customer-last-name', '#customer-phone', '#customer-email', '#customer-contact-value']) $(selector).addEventListener('input', () => $(selector).setCustomValidity(''));
   $('#customer-contact-method').addEventListener('change', () => { $('#customer-contact-value').value = ''; updateContactFields(); });
   $('#delivery-city').addEventListener('input', () => {
-    if (state.config?.delivery?.mode !== 'cdek_receiver') return;
+    if (!cdekDelivery()) return;
     cancelCitySearch(); shipping.city = null; resetPoints(); closeCitySuggestions(true);
     const query = $('#delivery-city').value.trim();
     $('#delivery-city').setCustomValidity(query ? 'Выберите населённый пункт из подсказок.' : '');
@@ -699,12 +832,12 @@
     if (query.length >= 2) shipping.searchTimer = setTimeout(searchCities, 350);
   });
   $('#delivery-city').addEventListener('focus', () => {
-    if (state.config?.delivery?.mode !== 'cdek_receiver' || shipping.city || shipping.config?.enabled !== true) return;
+    if (!cdekDelivery() || shipping.city || shipping.config?.enabled !== true) return;
     if (shipping.cities.length && shipping.cityQuery === $('#delivery-city').value.trim()) openCitySuggestions();
     else if ($('#delivery-city').value.trim().length >= 2 && !shipping.searchController) { clearTimeout(shipping.searchTimer); shipping.searchTimer = setTimeout(searchCities, 350); }
   });
   $('#delivery-city').addEventListener('keydown', event => {
-    if (state.config?.delivery?.mode !== 'cdek_receiver') return;
+    if (!cdekDelivery()) return;
     if (event.key === 'Escape') { cancelCitySearch(); closeCitySuggestions(); return; }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
@@ -742,14 +875,15 @@
   });
   $('[data-point-options]').addEventListener('focusout', event => { if (!event.currentTarget.contains(event.relatedTarget)) closePointPicker(); });
   document.addEventListener('pointerdown', event => { if (!$('[data-point-options]').contains(event.target)) closePointPicker(); });
-  $('#shipping-point').addEventListener('change', () => { updatePointDisplay(); calculateShipping(); });
-  $('[data-calculate-shipping]').addEventListener('click', calculateShipping);
+  $('#shipping-point').addEventListener('change', calculateShipping);
+  $('[data-shipping-retry]').addEventListener('click', calculateShipping);
   $('[data-retry]').addEventListener('click', () => state.retry?.());
   $('[data-check-status]').addEventListener('click', () => checkStatus(true));
   $('[data-qr]').addEventListener('error', () => {
     clearQr(); $('[data-order-hint]').textContent = 'QR-код не загрузился. Используйте ссылку на оплату или проверьте статус ещё раз.';
   });
   document.addEventListener('visibilitychange', () => {
+    scheduleShippingRefresh();
     if (document.hidden) stopPoll();
     else if (state.order && PENDING_STATUSES.has(state.order.status)) {
       if (Date.now() - state.pollStarted < POLL_WINDOW) checkStatus(false);

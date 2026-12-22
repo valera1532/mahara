@@ -8,8 +8,14 @@ return [
     // Enable only if your reverse proxy OVERWRITES X-Forwarded-For and
     // X-Forwarded-Proto and cannot be bypassed by direct public requests.
     'trust_proxy' => false,
-    // CDEK delivery is paid separately by the recipient. These values are needed
-    // for an estimate at checkout; package dimensions are centimetres, weight grams.
+    // The MAHARA storefront uses counter 114674420 on its production domain.
+    // Set yandex_counter_id to an empty string to turn off analytics. An explicit
+    // numeric ID also allows testing a separate counter on another hostname.
+    // 'analytics' => ['yandex_counter_id' => ''],
+    // See tools/cdek-prepaid.example.php in the repository for the local
+    // single-box example. Dimensions in centimetres, weight in grams.
+    // Keep each rule's cdek_service when buying its box at the CDEK office.
+    // The carrier's total_sum already includes this service and VAT.
     // Account/password: private data_dir/cdek-secrets.php. No map API key required.
     'shipping' => [
         'enabled' => false,
@@ -31,7 +37,9 @@ return [
         'receipt_enabled' => false,
         'taxation' => '', // Ask the accountant: osn/usn_income/usn_income_outcome/patent/esn.
         'item_tax' => '', // Actual item VAT code supported by the bank; do not guess.
-        'delivery_mode' => 'cdek_receiver', // Recipient pays CDEK separately; fixed also supported.
+        // cdek_prepaid requires estimates and a single_box configuration.
+        // cdek_receiver bills the recipient separately. fixed uses delivery_amount.
+        'delivery_mode' => 'cdek_receiver',
         'delivery_amount' => 0, // Kopecks, only for fixed delivery.
         'delivery_label' => '',
         'terms_url' => '/terms.html', // Drafts do NOT enable checkout.

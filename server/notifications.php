@@ -168,7 +168,7 @@ function mahara_order_shop_mail_message(array $job, array $row, string $label): 
     $deliveryLabel = mahara_order_mail_text($delivery['label'] ?? '', 250);
     if ($deliveryLabel !== '' && $deliveryLabel !== $address) $body .= "\nДоставка: " . $deliveryLabel;
     $body .= "\n";
-    if (!empty($delivery['quoteId'])) $body .= "Доставка СДЭК оплачивается отдельно перевозчику.\n";
+    $body .= mahara_order_delivery_text($row, $delivery, true);
     if ($row['tracking_number'] !== '' && in_array($job['event'], ['order_shipped', 'order_completed', 'order_tracking_updated'], true)) {
         $body .= 'Номер отправления: ' . mahara_order_mail_text($row['tracking_number'], 120) . "\nОтследить в СДЭК (введите номер отправления): https://www.cdek.ru/ru/tracking/\n";
     }
@@ -185,7 +185,7 @@ function mahara_order_mail_message(array $job, array $row): array {
     foreach (json_decode($row['items_json'], true, 64, JSON_THROW_ON_ERROR) as $item) $body .= $item['title'] . ' · ' . $item['size'] . ' × ' . $item['qty'] . "\n";
     $body .= "\nСтоимость товаров и оплачиваемых на сайте услуг: " . number_format((int)$row['total_amount'] / 100, 2, ',', ' ') . " ₽.\n";
     $delivery = json_decode($row['delivery_json'], true, 64, JSON_THROW_ON_ERROR);
-    if (!empty($delivery['quoteId'])) $body .= "Доставка СДЭК оплачивается отдельно перевозчику.\n";
+    $body .= mahara_order_delivery_text($row, $delivery, false);
     if ($row['tracking_number'] !== '' && in_array($job['event'], ['order_shipped', 'order_completed', 'order_tracking_updated'], true)) {
         $body .= 'Номер отправления: ' . $row['tracking_number'] . "\nОтследить в СДЭК (введите номер отправления): https://www.cdek.ru/ru/tracking/\n";
     }

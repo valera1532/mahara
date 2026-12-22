@@ -6,6 +6,7 @@
   "engines": { "node": ">=24.0.0" },
   "scripts": {
     "start": "node tools/php.cjs -S 127.0.0.1:8000 server/router.php",
+    "preview:shipping": "node tools/php.cjs -S 127.0.0.1:8011 tools/preview-shipping.php",
     "test": "node --test server/backend.test.cjs tests/cms-client.test.cjs",
     "test:cms": "node tools/audit-cms.cjs",
     "test:inventory": "node tests/inventory-browser.cjs",

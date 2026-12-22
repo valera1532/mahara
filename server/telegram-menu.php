@@ -32,7 +32,7 @@ function mahara_telegram_menu_view(string $filter = '', int $page = 0, string $i
     if (!isset($filters[$filter]) || $page < 0 || $page > 999999 || ($id !== '' && !preg_match('/^[a-f0-9]{32}$/D', $id))) throw new MaharaTelegramDeliveryError();
     $menu = ['text' => 'В меню', 'callback_data' => 'mm:home'];
     if ($id !== '') {
-        $row = mahara_query('SELECT id,number,items_json,customer_json,delivery_json,total_amount,status,fulfillment_status,tracking_number FROM checkout_orders WHERE id=?', [$id])->fetch();
+        $row = mahara_query('SELECT id,number,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,fulfillment_status,tracking_number FROM checkout_orders WHERE id=?', [$id])->fetch();
         $buttons = [[['text' => 'Назад к списку', 'callback_data' => 'mm:l:' . $filter . ':' . $page]], [$menu]];
         if (!$row) return ['text' => 'Заказ не найден. Вернитесь к списку и обновите его.', 'reply_markup' => ['inline_keyboard' => $buttons]];
         $event = match ($row['fulfillment_status']) { 'shipped' => 'order_shipped', 'completed' => 'order_completed', default => 'order_details' };

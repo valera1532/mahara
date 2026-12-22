@@ -81,6 +81,7 @@ function mahara_shipping_setup_dispatch(string $method): never {
         if (isset($response['location'])) { header('Location: ' . $response['location']); exit; }
         header('Content-Type: text/html; charset=utf-8');
         $csrfToken = $response['csrfToken']; $secretPresent = $response['secretPresent']; $notice = $response['notice'];
+        $deliveryMode = mahara_config()['payments']['delivery_mode'] ?? 'cdek_receiver';
         if ($method !== 'HEAD') require __DIR__ . '/templates/admin-shipping-setup.php';
         exit;
     } catch (MaharaHttpError $failure) { mahara_json(['error' => $failure->getMessage()], $failure->status); }

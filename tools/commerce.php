@@ -43,13 +43,14 @@ try {
     $shippingEstimateEnabled = ($shippingPublic['estimateEnabled'] ?? true) === true;
     $cdek = function_exists('mahara_shipping_secrets') ? mahara_shipping_secrets() : ['account' => '', 'password' => ''];
     $hasCdek = $cdek['account'] !== '' && $cdek['password'] !== '';
-    if ($payments['delivery_mode'] === 'cdek_receiver' && !$shippingReady) $missing[] = $shippingEstimateEnabled
+    if ($payments['delivery_mode'] === 'cdek_prepaid' && !$shippingReady) $missing[] = 'Расчёт СДЭК при оформлении, ключи, город отправления, тарифы, вес и размеры общей коробки, вместимость для каждой категории';
+    elseif ($payments['delivery_mode'] === 'cdek_receiver' && !$shippingReady) $missing[] = $shippingEstimateEnabled
         ? 'Ключи СДЭК, город отправления, тарифы, вес и размеры упакованных вещей'
         : 'API-реквизиты СДЭК и включение выбора пунктов выдачи';
-    elseif ($payments['delivery_mode'] === 'unconfigured') $missing[] = 'Настройки доставки';
+    elseif (!in_array($payments['delivery_mode'], ['fixed', 'cdek_receiver', 'cdek_prepaid'], true)) $missing[] = 'Настройки доставки';
     if ($payments['enabled'] !== true) $missing[] = 'Включение оплаты после проверки настроек';
     echo json_encode(['bankCredentialsPresent' => $hasBank, 'cdekCredentialsPresent' => $hasCdek,
-        'paymentEnabled' => mahara_payments_public_config()['enabled'], 'shippingEnabled' => $shippingReady, 'shippingEstimateEnabled' => $shippingEstimateEnabled,
+        'paymentEnabled' => mahara_payments_public_config()['enabled'], 'deliveryMode' => $payments['delivery_mode'], 'shippingEnabled' => $shippingReady, 'shippingEstimateEnabled' => $shippingEstimateEnabled,
         'receiptRequestEnabled' => $payments['receipt_enabled'] === true,
         'legalPublished' => $legal['ready'], 'legalMissing' => $legalMissing,
         'mailReady' => mahara_mail_ready(), 'missing' => $missing], JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR), "\n";

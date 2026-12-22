@@ -140,6 +140,36 @@ foreach (["Получатель: Тестовый покупатель\n", "Те
 notification_verify(str_contains($messages[1]['body'], 'https://shop.example.test/orders.html?order=' . $id . "\n") && !str_contains($messages[1]['body'], $accessToken) && !str_contains($messages[1]['body'], $createdToken) && !str_contains($messages[1]['body'], 'Buyer@example.test'), 'The shop link pins the exact order in the authenticated admin page without exposing customer capabilities or email.');
 $expectedCustomer = "Заказ создан.\nНомер заказа: MH-FIXTURE-1\n\nТестовое худи · M × 2\n\nСтоимость товаров и оплачиваемых на сайте услуг: 33 800,00 ₽.\nДоставка СДЭК оплачивается отдельно перевозчику.\n\nОткрыть заказ (одноразовая ссылка действует 24 часа):\nhttps://shop.example.test/checkout.html#access=" . $createdToken . "\n\nУсловия возврата: https://shop.example.test/returns.html\n\nЭто сообщение о заказе, не рекламная рассылка и не кассовый чек. Не передавайте ссылку на заказ другим людям.\n";
 notification_verify($messages[0]['body'] === $expectedCustomer, 'Adding fulfillment information for the shop leaves the complete customer template unchanged.');
+$prepaid = array_replace($order, [
+    'delivery_json' => json_encode(json_decode($order['delivery_json'], true) + [
+        'deliveryMode' => 'cdek_prepaid', 'shippingAmount' => 36050, 'tariffCode' => 136,
+        'packagingCode' => 'CARTON_BOX_L_12_KILOS', 'packagingAmount' => 10025,
+        'package' => ['length' => 31, 'width' => 25, 'height' => 38, 'weight' => 1600],
+    ], JSON_THROW_ON_ERROR),
+    'total_amount' => 3416050, 'delivery_amount' => 36050, 'fulfillment_status' => 'processing',
+]);
+foreach (['payment_pending' => 'order_created', 'paid' => 'payment_paid', 'refunded' => 'refund_completed'] as $status => $event) {
+    $prepaid['status'] = $status;
+    $buyerText = mahara_order_mail_message(['audience' => 'customer', 'event' => $event, 'link_token' => 'fixture'], $prepaid)['body'];
+    $shopText = mahara_order_mail_message(['audience' => 'shop', 'event' => $event], $prepaid)['body'];
+    $telegramText = mahara_telegram_message(['event' => $event], $prepaid);
+    foreach ([$buyerText, $shopText, $telegramText] as $body) {
+        notification_verify(str_contains($body, '34 160,50 ₽') && str_contains($body, '360,50 ₽ включена в сумму заказа') && !str_contains($body, 'отдельно'), 'All channels show the delivery component and combined order total for ' . $status);
+    }
+    notification_verify(str_contains($buyerText, 'При получении доплачивать не нужно') === ($status === 'paid') && !str_contains($buyerText, 'Тариф СДЭК'), 'Only paid orders tell the buyer the order needs no further payment.');
+    notification_verify(str_contains($buyerText, 'В том числе упаковка — 100,25 ₽.') && !str_contains($buyerText, 'CARTON_BOX'), 'The customer sees the packaging component without internal service codes.');
+    foreach ([$shopText, $telegramText] as $body) {
+        notification_verify(str_contains($body, 'В том числе коробка СДЭК L — 100,25 ₽.') && !str_contains($body, 'CARTON_BOX'), 'Owner mail and Telegram identify the included box and its cost.');
+        notification_verify(str_contains($body, 'Плательщик в СДЭК — отправитель') === ($status === 'paid') && str_contains($body, 'Тариф СДЭК: 136') && str_contains($body, '31×25×38 см, 1600 г'), 'Store staff see the package, tariff and status-appropriate payer instructions.');
+    }
+}
+$unpacked = json_decode($prepaid['delivery_json'], true);
+unset($unpacked['packagingCode'], $unpacked['packagingAmount']);
+foreach ([[], ['packagingCode' => 'CARTON_BOX_L_12_KILOS', 'packagingAmount' => 36051], ['packagingCode' => 'UNKNOWN', 'packagingAmount' => 100]] as $extra) {
+    $prepaid['delivery_json'] = json_encode($unpacked + $extra, JSON_THROW_ON_ERROR);
+    $text = mahara_telegram_message(['event' => 'order_details'], $prepaid);
+    notification_verify(!str_contains($text, 'В том числе') && str_contains($text, 'Коробка: 31×25×38 см, 1600 г'), 'Orders without a valid box component keep their original dimensions and no new charge.');
+}
 $contactOrder = $order;
 foreach (['telegram' => 'Telegram', 'whatsapp' => 'WhatsApp', 'max' => 'MAX', 'phone' => 'Телефон', 'email' => 'Электронная почта'] as $method => $label) {
     $contactOrder['customer_json'] = json_encode(['name' => 'Иван Тестов', 'contactMethod' => $method, 'contactValue' => 'preferred-contact@example.test'], JSON_THROW_ON_ERROR);

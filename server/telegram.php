@@ -157,6 +157,41 @@ function mahara_order_contact_text(array $customer): string {
     return $value === '' ? '' : $labels[$method] . ' — ' . $value;
 }
 
+// Mail and Telegram describe the terms stored with this order, even after a mode change.
+function mahara_order_delivery_text(array $row, mixed $delivery, bool $shop): string {
+    if (!is_array($delivery) || !$delivery) return '';
+    $mode = mahara_payments_delivery_mode($row);
+    if ($mode === 'cdek_receiver') return "Доставка СДЭК оплачивается отдельно перевозчику.\n";
+    if ($mode !== 'cdek_prepaid') return '';
+    $amount = number_format((int)$row['delivery_amount'] / 100, 2, ',', ' ');
+    $text = "Доставка СДЭК за $amount ₽ включена в сумму заказа.\n";
+    $size = match ($delivery['packagingCode'] ?? null) {
+        'CARTON_BOX_S_2_KILOS' => 'S', 'CARTON_BOX_M' => 'M',
+        'CARTON_BOX_L_12_KILOS' => 'L', 'CARTON_BOX_XL_18_KILOS' => 'XL',
+        default => null,
+    };
+    $packaging = $delivery['packagingAmount'] ?? null;
+    $packaged = $size !== null && is_int($packaging) && $packaging >= 0 && $packaging <= (int)$row['delivery_amount'];
+    if ($packaged) {
+        $label = $shop ? "коробка СДЭК $size" : 'упаковка';
+        $text .= "В том числе $label — " . number_format($packaging / 100, 2, ',', ' ') . " ₽.\n";
+    }
+    if ($row['status'] === 'paid') {
+        $text .= $shop
+            ? "Покупатель оплатил доставку на сайте. Плательщик в СДЭК — отправитель.\n"
+            : "Вы оплатили доставку на сайте. При получении доплачивать не нужно.\n";
+    }
+    if ($shop && is_int($delivery['tariffCode'] ?? null)) $text .= 'Тариф СДЭК: ' . $delivery['tariffCode'] . "\n";
+    $box = $delivery['package'] ?? null;
+    if ($shop && is_array($box)) {
+        foreach (['length', 'width', 'height', 'weight'] as $key) {
+            if (!is_int($box[$key] ?? null) || $box[$key] <= 0) return $text;
+        }
+        $text .= sprintf("%s: %d×%d×%d см, %d г\n", $packaged ? 'Посылка' : 'Коробка', $box['length'], $box['width'], $box['height'], $box['weight']);
+    }
+    return $text;
+}
+
 function mahara_telegram_message(array $job, array $row): string {
     $labels = ['order_created' => 'Заказ создан', 'payment_paid' => 'Оплата подтверждена', 'refund_completed' => 'Возврат денег подтверждён', 'order_shipped' => 'Заказ передан в доставку', 'order_completed' => 'Заказ завершён', 'order_tracking_updated' => 'Номер отправления обновлён'];
     $statuses = ['payment_pending' => 'ожидает оплаты', 'paid' => 'оплачен', 'refund_pending' => 'возврат в обработке', 'refunded' => 'деньги возвращены', 'partial_refunded' => 'частичный возврат', 'canceled' => 'отменён', 'expired' => 'срок оплаты истёк', 'failed' => 'ошибка оплаты'];
@@ -186,6 +221,7 @@ function mahara_telegram_message(array $job, array $row): string {
     $label = mahara_telegram_bounded_text($delivery['label'] ?? null, 200);
     if ($label !== '' && $label !== $address) $details .= "\nДоставка: " . $label;
     $footer = "\n\nСумма заказа: " . number_format((int)$row['total_amount'] / 100, 2, ',', ' ') . " ₽.\n";
+    $footer .= mahara_order_delivery_text($row, $delivery, true);
     if (in_array($job['event'], ['order_shipped', 'order_completed', 'order_tracking_updated'], true) && $row['tracking_number'] !== '') $footer .= 'Номер отправления: ' . mahara_telegram_text($row['tracking_number'], 120) . "\n";
     // This is an authenticated admin search, never a customer bearer link.
     $footer .= "\nПанель магазина: " . mahara_config()['origin'] . '/orders.html?q=' . rawurlencode($number);
@@ -268,7 +304,7 @@ function mahara_telegram_work(int $limit = 3): array {
             $db->exec('COMMIT');
         } catch (Throwable $error) { try { $db->exec('ROLLBACK'); } catch (Throwable) {} throw $error; }
         try {
-            $row = mahara_query('SELECT number,items_json,customer_json,delivery_json,total_amount,status,fulfillment_status,tracking_number FROM checkout_orders WHERE id=?', [$job['order_id']])->fetch();
+            $row = mahara_query('SELECT number,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,fulfillment_status,tracking_number FROM checkout_orders WHERE id=?', [$job['order_id']])->fetch();
             if (!$row) throw new MaharaTelegramDeliveryError();
             mahara_telegram_send($job['chat_id'], mahara_telegram_message($job, $row));
             $sent += mahara_query("UPDATE order_telegram_queue SET status='sent',sent_at=?,lease=NULL WHERE id=? AND lease=? AND status='sending'", [time(), $job['id'], $lease])->rowCount();

@@ -102,10 +102,13 @@ function mahara_payments_legal_url(mixed $url): ?string {
 
 function mahara_payments_public_config(): array {
     $config = mahara_payments_config();
-    $mode = in_array($config['delivery_mode'], ['fixed', 'cdek_receiver'], true) ? $config['delivery_mode'] : 'unconfigured';
+    $mode = in_array($config['delivery_mode'], ['fixed', 'cdek_receiver', 'cdek_prepaid'], true) ? $config['delivery_mode'] : 'unconfigured';
     $amount = $mode === 'fixed' && is_int($config['delivery_amount']) && $config['delivery_amount'] >= 0 && $config['delivery_amount'] <= 10000000 ? $config['delivery_amount'] : 0;
     $validDelivery = $mode !== 'unconfigured' && ($mode !== 'fixed' || $amount === $config['delivery_amount']);
-    if ($mode === 'cdek_receiver') $validDelivery = $validDelivery && function_exists('mahara_shipping_public_config') && mahara_shipping_public_config()['enabled'] === true;
+    if (in_array($mode, ['cdek_receiver', 'cdek_prepaid'], true)) {
+        $shipping = function_exists('mahara_shipping_public_config') ? mahara_shipping_public_config() : [];
+        $validDelivery = $validDelivery && ($shipping['enabled'] ?? false) === true && ($mode !== 'cdek_prepaid' || ($shipping['estimateEnabled'] ?? false) === true);
+    }
     $terms = mahara_payments_legal_url($config['terms_url']); $privacy = mahara_payments_legal_url($config['privacy_url']);
     $taxes = ['none', 'vat0', 'vat5', 'vat7', 'vat10', 'vat22', 'vat105', 'vat107', 'vat110', 'vat122'];
     $validReceipt = $config['receipt_enabled'] === true && in_array($config['taxation'], ['osn', 'usn_income', 'usn_income_outcome', 'esn', 'patent'], true)
@@ -116,8 +119,14 @@ function mahara_payments_public_config(): array {
     $validOrigin = is_string($origin) && $origin !== '' && (!mahara_config()['production'] || str_starts_with($origin, 'https://'));
     $certificatesReady = mahara_tbank_certificates_ready();
     $enabled = $config['enabled'] === true && $validDelivery && $validReceipt && $credentials && $terms !== null && $privacy !== null && $validOrigin && $certificatesReady;
+    $label = match ($mode) {
+        'cdek_prepaid' => 'Доставка СДЭК включена в сумму заказа',
+        'cdek_receiver' => 'СДЭК — доставка оплачивается при получении отдельно',
+        default => 'Доставка',
+    };
+    if ($mode !== 'cdek_prepaid' && is_string($config['delivery_label']) && $config['delivery_label'] !== '') $label = $config['delivery_label'];
     return ['enabled' => $enabled, 'currency' => 'RUB',
-        'delivery' => ['mode' => $mode, 'label' => is_string($config['delivery_label']) && $config['delivery_label'] !== '' ? $config['delivery_label'] : ($mode === 'cdek_receiver' ? 'СДЭК — доставка оплачивается при получении отдельно' : 'Доставка'), 'amount' => $amount],
+        'delivery' => ['mode' => $mode, 'label' => $label, 'amount' => $mode === 'cdek_prepaid' ? null : $amount],
         'legal' => ['termsUrl' => $terms, 'privacyUrl' => $privacy],
         'message' => $enabled ? '' : 'Оплата через СБП временно недоступна. Оформление заказа пока отключено.'];
 }
@@ -197,7 +206,8 @@ function mahara_payments_items(mixed $input): array {
 }
 
 // Call under a transaction when reserving: catalogue, price and stock form one snapshot.
-function mahara_payments_quote(mixed $input): array {
+function mahara_payments_quote(mixed $input, ?string $shippingQuoteId = null, ?array &$validatedDelivery = null): array {
+    $validatedDelivery = null;
     mahara_payments_schema(); $items = []; $subtotal = 0;
     foreach (mahara_payments_items($input) as $item) {
         $product = mahara_inventory_product($item['id'], $item['size']);
@@ -210,9 +220,22 @@ function mahara_payments_quote(mixed $input): array {
         $amount = $unit * $item['qty']; $subtotal += $amount;
         $items[] = $item + ['title' => $product['title'], 'image' => $product['image'], 'unitAmount' => $unit, 'amount' => $amount];
     }
-    $delivery = mahara_payments_public_config()['delivery']['amount'];
+    $public = mahara_payments_public_config(); $prepaid = $public['delivery']['mode'] === 'cdek_prepaid';
+    $delivery = $public['delivery']['amount']; $extra = [];
+    if ($shippingQuoteId !== null && !preg_match('/^[a-f0-9]{48}$/D', $shippingQuoteId)) mahara_fail('Некорректный расчёт доставки.');
+    if ($prepaid) {
+        $extra = ['deliveryPending' => $shippingQuoteId === null, 'shippingQuoteId' => $shippingQuoteId];
+        if ($shippingQuoteId === null) {
+            if ($subtotal > 1000000000) mahara_fail('Сумма заказа превышает допустимую.');
+            return ['items' => $items, 'subtotalAmount' => $subtotal, 'deliveryAmount' => null, 'totalAmount' => null, 'currency' => 'RUB'] + $extra;
+        }
+        if (!function_exists('mahara_shipping_validate')) throw new MaharaHttpError(503, 'Расчёт доставки пока не подключён.');
+        $validatedDelivery = mahara_shipping_validate(['quoteId' => $shippingQuoteId], $input);
+        $delivery = $validatedDelivery['shippingAmount'] ?? null;
+        if (($validatedDelivery['estimated'] ?? false) !== true || !is_int($delivery) || $delivery < 0 || $delivery > 10000000) throw new MaharaHttpError(409, 'Стоимость доставки не подтверждена. Рассчитайте её повторно.');
+    } elseif ($shippingQuoteId !== null) throw new MaharaHttpError(409, 'Способ оплаты доставки изменился. Обновите оформление заказа.');
     if ($subtotal + $delivery > 1000000000) mahara_fail('Сумма заказа превышает допустимую.');
-    return ['items' => $items, 'subtotalAmount' => $subtotal, 'deliveryAmount' => $delivery, 'totalAmount' => $subtotal + $delivery, 'currency' => 'RUB'];
+    return ['items' => $items, 'subtotalAmount' => $subtotal, 'deliveryAmount' => $delivery, 'totalAmount' => $subtotal + $delivery, 'currency' => 'RUB'] + $extra;
 }
 
 function mahara_tbank_token(array $payload, string $password): string {
@@ -346,10 +369,17 @@ function mahara_payments_row(string $id): array {
     return $row;
 }
 
+function mahara_payments_delivery_mode(array $row): string {
+    $delivery = is_string($row['delivery_json'] ?? null) ? json_decode($row['delivery_json'], true, 64) : null;
+    if (in_array($delivery['deliveryMode'] ?? null, ['fixed', 'cdek_receiver', 'cdek_prepaid'], true)) return $delivery['deliveryMode'];
+    // Orders predating deliveryMode used quoteId only for receiver-paid CDEK.
+    return !empty($delivery['quoteId']) ? 'cdek_receiver' : 'fixed';
+}
+
 function mahara_payments_view(array $row, bool $admin = false): array {
     $order = ['id' => $row['id'], 'number' => $row['number'], 'status' => $row['status'],
         'totalAmount' => (int)$row['total_amount'], 'currency' => 'RUB', 'items' => json_decode($row['items_json'], true, 64, JSON_THROW_ON_ERROR),
-        'deliveryAmount' => (int)$row['delivery_amount'], 'createdAt' => gmdate('Y-m-d\TH:i:s\Z', (int)$row['created_at']),
+        'deliveryAmount' => (int)$row['delivery_amount'], 'deliveryMode' => mahara_payments_delivery_mode($row), 'createdAt' => gmdate('Y-m-d\TH:i:s\Z', (int)$row['created_at']),
         'fulfillmentStatus' => $row['fulfillment_status'], 'trackingNumber' => $row['tracking_number'], 'receiptStatus' => $row['receipt_status']];
     if ($admin) $order += ['customer' => json_decode($row['customer_json'], true, 64, JSON_THROW_ON_ERROR), 'delivery' => json_decode($row['delivery_json'], true, 64, JSON_THROW_ON_ERROR), 'bankStatus' => $row['bank_status'], 'paymentId' => $row['payment_id'],
         'initOutcome' => $row['init_outcome'], 'refundOutcome' => $row['refund_outcome'],
@@ -429,10 +459,9 @@ function mahara_payments_create(mixed $input, ?bool &$orderNotCreated = null): a
     if ($input['acceptedTerms'] !== true) mahara_fail('Подтвердите условия заказа.');
     $expected = mahara_integer($input['expectedTotalAmount'], 1000, 1000000000, 'Сумма заказа');
     $items = mahara_payments_items($input['items']);
-    $previous = null; $legacyRetry = false;
+    mahara_payments_schema();
+    $previous = mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch(); $legacyRetry = false;
     if (is_array($input['customer']) && array_key_exists('name', $input['customer']) && !array_key_exists('firstName', $input['customer']) && !array_key_exists('lastName', $input['customer'])) {
-        mahara_payments_schema();
-        $previous = mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
         $storedCustomer = $previous ? json_decode($previous['customer_json'], true, 64, JSON_THROW_ON_ERROR) : null;
         // Only a retry of an existing legacy order may use the former schema.
         // Its complete canonical payload is still compared below before recovery.
@@ -440,36 +469,38 @@ function mahara_payments_create(mixed $input, ?bool &$orderNotCreated = null): a
         $legacyRetry = true;
     }
     $customer = mahara_payments_customer($input['customer'], $legacyRetry);
-    $receiver = mahara_payments_config()['delivery_mode'] === 'cdek_receiver';
-    mahara_object($input['delivery'], $receiver ? ['city', 'point', 'address', 'quoteId'] : ['city', 'point', 'address'], 'Доставка');
+    $mode = $previous ? mahara_payments_delivery_mode($previous) : mahara_payments_config()['delivery_mode'];
+    $cdek = in_array($mode, ['cdek_receiver', 'cdek_prepaid'], true);
+    mahara_object($input['delivery'], $cdek ? ['city', 'point', 'address', 'quoteId'] : ['city', 'point', 'address'], 'Доставка');
     $delivery = ['city' => mahara_text($input['delivery']['city'], 'Город', 150, true), 'point' => mahara_text($input['delivery']['point'], 'Пункт выдачи', 250), 'address' => mahara_text($input['delivery']['address'], 'Адрес', 500)];
-    if ($receiver) $delivery['quoteId'] = mahara_text($input['delivery']['quoteId'], 'Расчёт доставки', 100, true);
+    if ($cdek) $delivery['quoteId'] = mahara_text($input['delivery']['quoteId'], 'Расчёт доставки', 100, true);
     if ($delivery['point'] === '' && $delivery['address'] === '') mahara_fail('Укажите пункт выдачи или адрес доставки.');
     $payload = json_encode([$items, $customer, $delivery, $expected], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
-    mahara_payments_schema();
-    $previous = $previous ?: mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
     if ($previous) {
         if (!hash_equals($previous['request_payload'], $payload)) throw new MaharaHttpError(409, 'Идентификатор заказа уже использован с другими данными.');
         $row = mahara_payments_reconcile($previous['id']);
         return mahara_payments_view($row) + ['accessToken' => $row['access_token']];
     }
     if (!mahara_payments_public_config()['enabled']) throw new MaharaHttpError(503, 'Онлайн-оплата пока не подключена.');
-    $row = mahara_payments_transaction(static function () use ($requestId, $payload, $items, $customer, $delivery, $expected, $receiver, &$orderNotCreated): array {
+    $row = mahara_payments_transaction(static function () use ($requestId, $payload, $items, $customer, $delivery, $expected, $mode, &$orderNotCreated): array {
         $previous = mahara_query('SELECT * FROM checkout_orders WHERE request_id=?', [$requestId])->fetch();
         if ($previous) {
             if (!hash_equals($previous['request_payload'], $payload)) throw new MaharaHttpError(409, 'Идентификатор заказа уже использован с другими данными.');
             return $previous;
         }
         try {
-            $quote = mahara_payments_quote($items);
+            // Validate once under the lock. Save the same destination and parcel
+            // that supplied the price, without a network call or a second lookup.
+            $quote = mahara_payments_quote($items, $mode === 'cdek_prepaid' ? $delivery['quoteId'] : null, $prepaidDelivery);
             if ($quote['totalAmount'] !== $expected) throw new MaharaHttpError(409, 'Стоимость заказа изменилась. Проверьте сумму и подтвердите заказ повторно.');
             if ($quote['totalAmount'] < 1000) mahara_fail('Минимальная сумма оплаты СБП — 10 рублей.');
-            if ($receiver) {
+            if ($mode === 'cdek_prepaid') {
+                $delivery = $prepaidDelivery;
+            } elseif ($mode === 'cdek_receiver') {
                 if (!function_exists('mahara_shipping_validate')) throw new MaharaHttpError(503, 'Расчёт доставки пока не подключён.');
-                // This hook validates a persisted, cart-bound CDEK quote locally;
-                // it must not make network calls while SQLite's lock is held.
                 $delivery = mahara_shipping_validate($delivery, $items);
             }
+            $delivery['deliveryMode'] = $mode;
         } catch (MaharaHttpError $error) {
             // Only this locked, pre-INSERT validation proves that the request
             // has no order/reservation. A 409 from an existing order's bank
@@ -800,8 +831,11 @@ function mahara_payments_api(string $path, string $method): bool {
     if (in_array($route, ['quote', 'create'], true)) mahara_require_origin();
     if ($route === 'config') mahara_json(mahara_payments_public_config());
     if ($route === 'quote') {
-        $input = mahara_read_json(16384); mahara_object($input, ['items'], 'Корзина');
-        mahara_payments_schema(); mahara_json(mahara_inventory_transaction(static fn(): array => mahara_payments_quote($input['items'])));
+        $input = mahara_read_json(16384);
+        $hasShippingQuote = is_array($input) && array_key_exists('shippingQuoteId', $input);
+        mahara_object($input, $hasShippingQuote ? ['items', 'shippingQuoteId'] : ['items'], 'Корзина');
+        $shippingQuoteId = $hasShippingQuote ? mahara_text($input['shippingQuoteId'], 'Расчёт доставки', 48, true) : null;
+        mahara_payments_schema(); mahara_json(mahara_inventory_transaction(static fn(): array => mahara_payments_quote($input['items'], $shippingQuoteId)));
     }
     if ($route === 'create') {
         $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';

@@ -53,6 +53,8 @@ async function run() {
     };
     await context.route('**/api/**', routeApi);
     const page = await context.newPage(); await page.goto(`${origin}/catalog.html`); await ready(page);
+    const analyticsEvents = [];
+    await page.exposeFunction('maharaAnalyticsEvent', (...args) => { analyticsEvents.push(args); });
     check(await card(page).locator('[data-size-choice="S"]').isDisabled(), 'Known sold-out size is disabled');
     check(await card(page).locator('[data-size-choice="XL"]').isDisabled(), 'Untracked size cannot be advertised as available');
     check(await card(page).locator('[data-size-choice="M"]').isEnabled(), 'Confirmed available size remains usable');
@@ -64,6 +66,7 @@ async function run() {
     equal((await cart(page))[0].qty, 2, 'Quantity plus updates the saved cart');
     await row.locator('[data-cart-delta="-1"]').click(); await waitQty(page, 'hoodie-black', 'M', 1);
     check(await row.locator('[data-cart-delta="-1"]').isDisabled(), 'Quantity cannot decrease below one');
+    equal(analyticsEvents, [['add_to_cart'], ['add_to_cart']], 'Only saved additions report the add-to-cart goal, with no cart data');
     await page.locator('.cart-close').click();
 
     const other = await context.newPage(); await other.goto(`${origin}/catalog.html`); await ready(other);
@@ -97,8 +100,10 @@ async function run() {
     await openCart(page);
     check(await page.locator('[data-cart-delta="1"]').isDisabled(), 'Twenty is the consistent maximum quantity');
     await page.locator('.cart-close').click();
+    const eventsAtLimit = analyticsEvents.length;
     await add(page).click();
     equal((await cart(page))[0].qty, 20, 'Adding the same size cannot exceed twenty');
+    equal(analyticsEvents.length, eventsAtLimit, 'An addition rejected by the stock limit sends no goal');
 
     fixture.maxQty = 2; await page.reload(); await ready(page); await openCart(page);
     check((await page.locator('.cart-item__warning').textContent()).includes('Доступно только 2'), 'Lower current stock explains an oversized existing quantity');
@@ -130,8 +135,11 @@ async function run() {
     fixture.failAvailability = false; await page.locator('[data-stock-retry]').click(); await ready(page);
     check(await add(page).isEnabled(), 'Retry restores stock controls after a transient error');
 
+    const eventsBeforeQuickView = analyticsEvents.length;
     await card(page).hover(); await card(page).locator('[data-quick-open]').click();
     check(await page.locator('[data-quick-facts]').isHidden(), 'Quick view does not invent missing factual product data');
+    await page.evaluate(content => window.dispatchEvent(new CustomEvent('mahara:content-saved', { detail: content })), fixture.content);
+    equal(analyticsEvents.slice(eventsBeforeQuickView), [['view_item']], 'Opening a quick view counts once even after a CMS refresh');
     await page.locator('.quick-view__close').click();
     await page.evaluate(() => { const product = window.MaharaCatalog.products.find(item => item.id === 'hoodie-black'); product.composition = '100% хлопок'; product.care = '<img src=x onerror="window.factsInjected=true">'; product.measurements = 'M: ширина 60 см'; });
     await card(page).hover(); await card(page).locator('[data-quick-open]').click();
@@ -155,6 +163,12 @@ async function run() {
     equal(await page.locator('[data-newsletter-form]').count(), 0, 'Unimplemented newsletter form does not collect email');
     equal(await page.locator('[data-newsletter-social] a').count(), 2, 'Newsletter area offers real social destinations');
     check(!(await page.locator('body').textContent()).includes('по миру'), 'Storefront does not promise unsupported worldwide shipping');
+    const eventsBeforeCheckout = analyticsEvents.length;
+    await page.route('**/checkout.html', route => route.fulfill({ contentType: 'text/html', body: '<title>Checkout fixture</title>' }));
+    await openCart(page);
+    await page.locator('[data-checkout]').click();
+    await page.waitForURL(`${origin}/checkout.html`);
+    equal(analyticsEvents.slice(eventsBeforeCheckout), [['begin_checkout']], 'Proceeding from the cart sends only the checkout goal name');
 
     console.log('Storefront: chosen sizes survive returning to a refreshed catalog/product page');
     for (const [label, route, selector, titleSelector] of [

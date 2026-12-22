@@ -89,7 +89,10 @@
 
   $$('[data-checkout]').forEach(button => button.addEventListener('click', () => {
     state.cart = readCart(); updateCartUI();
-    if (state.cart.length && !button.disabled) window.location.assign('/checkout.html');
+    if (state.cart.length && !button.disabled) {
+      window.maharaAnalyticsEvent?.('begin_checkout');
+      window.location.assign('/checkout.html');
+    }
   }));
 
   let initialProductGrids = new WeakMap();
@@ -201,7 +204,10 @@
       else current.push({ id: productId, size, qty: 1 });
       return current;
     });
-    if (saved) showToast(`${product.title} · ${size} — в корзине`);
+    if (saved) {
+      showToast(`${product.title} · ${size} — в корзине`);
+      window.maharaAnalyticsEvent?.('add_to_cart');
+    }
     return saved;
   }
 
@@ -209,8 +215,8 @@
     return changeCart(current => current.filter(item => item.id !== id || item.size !== size));
   }
 
-  function changeQuantity(id, size, delta) {
-    return changeCart(current => {
+  async function changeQuantity(id, size, delta) {
+    const saved = await changeCart(current => {
       const item = current.find(item => item.id === id && item.size === size);
       if (!item) return null;
       const max = stockFor(id, size).maxQty;
@@ -218,6 +224,8 @@
       item.qty = Math.max(1, item.qty + delta);
       return current;
     });
+    if (saved && delta > 0) window.maharaAnalyticsEvent?.('add_to_cart');
+    return saved;
   }
 
   function stockFor(id, size) {
@@ -603,7 +611,10 @@
 
     updateStockUI();
     if (refresh && restoreSizeFocus) $('[data-quick-size].is-active', sizesNode)?.focus();
-    if (!refresh) openOverlay(modal);
+    if (!refresh) {
+      openOverlay(modal);
+      window.maharaAnalyticsEvent?.('view_item');
+    }
   }
 
   function closeQuickView() {

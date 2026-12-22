@@ -22,6 +22,8 @@ for (const file of fs.readdirSync(root).filter(file => file.endsWith('.html'))) 
 }
 copy('server/templates/admin-payment-setup.php');
 copy('server/templates/admin-shipping-setup.php');
+copy('assets/analytics.js');
+copy('assets/analytics.css');
 for (const directory of ['images','icons']) {
   for (const file of fs.readdirSync(path.join(root,'assets',directory))) {
     if (/\.(?:webp|png|jpe?g|svg|ico)$/i.test(file)) copy(`assets/${directory}/${file}`);

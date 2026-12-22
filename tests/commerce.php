@@ -60,8 +60,11 @@ $GLOBALS['mahara_payments_test_config'] = [
 $GLOBALS['mahara_payments_test_secrets'] = ['terminal_key' => 'TEST-TERMINAL', 'password' => 'fixture-password'];
 $GLOBALS['mahara_mail_test_config'] = ['enabled' => true, 'host' => 'smtp.example.test', 'from' => 'shop@example.test', 'shop_email' => 'owner@example.test'];
 $GLOBALS['mahara_mail_test_secrets'] = ['username' => 'fixture-user', 'password' => 'fixture-mail-password'];
+$GLOBALS['mahara_mail_test_transport'] = static function (): never { throw new RuntimeException('Commerce web hooks must not send SMTP.'); };
+$GLOBALS['mahara_telegram_test_config'] = ['enabled' => false];
+$GLOBALS['mahara_telegram_test_secrets'] = ['token' => ''];
 
-$checks = 0; $cdekCalls = []; $bankCalls = []; $bank = [];
+$checks = 0; $cdekCalls = []; $bankCalls = []; $bank = []; $shippingPrice = 345.67;
 function commerce_verify(bool $condition, string $message): void {
     global $checks;
     $checks++;
@@ -79,10 +82,10 @@ function commerce_uuid(): string {
     static $number = 0;
     return sprintf('00000000-0000-4000-8000-%012d', ++$number);
 }
-function commerce_request(array $items, string $quoteId): array {
+function commerce_request(array $items, string $quoteId, ?int $expectedTotal = null): array {
     return [
         'requestId' => commerce_uuid(), 'items' => $items,
-        'expectedTotalAmount' => mahara_payments_quote($items)['totalAmount'],
+        'expectedTotalAmount' => $expectedTotal ?? mahara_payments_quote($items)['totalAmount'],
         'customer' => ['firstName' => 'Иван', 'lastName' => 'Покупатель', 'email' => 'buyer@example.test', 'phone' => '+7 (999) 123-45-67'],
         'delivery' => ['city' => 'Поддельный город', 'point' => 'FAKE1', 'address' => 'Поддельный адрес', 'quoteId' => $quoteId],
         'acceptedTerms' => true,
@@ -99,6 +102,13 @@ function commerce_state(): array {
         'cdekCalls' => count($cdekCalls), 'bankCalls' => count($bankCalls),
     ];
 }
+function commerce_provider_outside_write_lock(): void {
+    // A second SQLite writer can start only after checkout releases its write lock.
+    $probe = new PDO('sqlite:' . mahara_config()['data_dir'] . '/mahara.sqlite', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+    $probe->exec('PRAGMA busy_timeout=1');
+    $probe->exec('BEGIN IMMEDIATE');
+    $probe->exec('ROLLBACK');
+}
 
 $statusProcess = proc_open([PHP_BINARY, __FILE__, '--status-fixture'], [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $statusPipes, dirname(__DIR__), null, ['bypass_shell' => true]);
 if (!is_resource($statusProcess)) throw new RuntimeException('Cannot start isolated readiness fixture.');
@@ -108,7 +118,8 @@ $readiness = json_decode($statusOutput, true, 64, JSON_THROW_ON_ERROR);
 commerce_verify($readiness['paymentEnabled'] === true && $readiness['legalPublished'] === false && $readiness['legalMissing'] !== [] && $readiness['missing'] === [], 'Draft documents remain honestly unpublished and informational without blocking payment readiness.');
 commerce_verify(!mahara_merchant_legal_status()['ready'] && mahara_payments_public_config()['enabled'], 'Configured checkout can operate with built-in draft documents without publishing them.');
 
-$GLOBALS['mahara_shipping_test_transport'] = static function (string $method, string $path, array $data, ?string $token) use (&$cdekCalls): array {
+$GLOBALS['mahara_shipping_test_transport'] = static function (string $method, string $path, array $data, ?string $token) use (&$cdekCalls, &$shippingPrice): array {
+    commerce_provider_outside_write_lock();
     $cdekCalls[] = [$method, $path, $data];
     if ($path === 'oauth/token') {
         commerce_verify($method === 'POST' && $token === null && $data['client_id'] === 'test-only-account', 'CDEK authenticates with synthetic server credentials.');
@@ -124,12 +135,27 @@ $GLOBALS['mahara_shipping_test_transport'] = static function (string $method, st
     }
     if ($path === 'calculator/tarifflist') {
         commerce_verify($method === 'POST' && $data['from_location'] === ['code' => 44] && $data['to_location'] === ['code' => 44], 'Shipping calculates between verified sender/destination city codes.');
-        commerce_verify($data['packages'] === array_fill(0, 2, $GLOBALS['mahara_shipping_test_config']['packages_by_category']['hoodie']), 'CDEK receives configured dimensions for both units.');
-        return ['tariff_codes' => [['tariff_code' => 136, 'delivery_mode' => 4, 'delivery_sum' => 345.67, 'period_min' => 2, 'period_max' => 4]]];
+        if (($GLOBALS['mahara_shipping_test_config']['packing_mode'] ?? 'per_item') === 'single_box') {
+            commerce_verify($data['packages'] == [['weight' => 1600, 'length' => 31, 'width' => 25, 'height' => 38]], 'Prepaid CDEK calculation packs both hoodies in one L box.');
+        } else commerce_verify($data['packages'] === array_fill(0, 2, $GLOBALS['mahara_shipping_test_config']['packages_by_category']['hoodie']), 'Legacy receiver calculation retains the configured package per unit.');
+        $listPrice = mahara_payments_config()['delivery_mode'] === 'cdek_prepaid' ? 575 : $shippingPrice;
+        return ['tariff_codes' => [['tariff_code' => 136, 'delivery_mode' => 4, 'delivery_sum' => $listPrice, 'period_min' => 2, 'period_max' => 4]]];
+    }
+    if ($path === 'calculator/tariff') {
+        $list = $cdekCalls[count($cdekCalls) - 2];
+        commerce_verify($method === 'POST' && $list[1] === 'calculator/tarifflist' && $data == $list[2] + [
+            'tariff_code' => 136, 'delivery_point' => 'MSK1', 'services' => [['code' => 'CARTON_BOX_L_12_KILOS', 'parameter' => '1']],
+        ], 'The prepaid calculation requests one L box on the selected tariff and PVZ.');
+        return ['currency' => 'RUB', 'delivery_sum' => $shippingPrice ? 575 : 0, 'total_sum' => $shippingPrice, 'period_min' => 3, 'period_max' => 5,
+            'services' => [
+                ['code' => 'INSURANCE', 'total_sum' => $shippingPrice ? 40.25 : 0],
+                ['code' => 'CARTON_BOX_L_12_KILOS', 'total_sum' => $shippingPrice ? 181.9 : 0],
+            ]];
     }
     throw new RuntimeException('Unexpected CDEK transport call: ' . $path);
 };
 $GLOBALS['mahara_payments_test_transport'] = static function (string $method, array $payload, string $url) use (&$bankCalls, &$bank): array {
+    commerce_provider_outside_write_lock();
     $bankCalls[] = [$method, $payload];
     commerce_verify($url === 'https://securepay.tinkoff.ru/v2/' . $method, 'Bank requests have the fixed provider URL.');
     commerce_verify($payload['Token'] === mahara_tbank_token($payload, 'fixture-password'), 'Bank requests carry a valid synthetic terminal signature.');
@@ -176,7 +202,7 @@ commerce_verify((int)$row['accepted_at'] >= (int)$row['created_at'] && $row['ter
 $delivery = json_decode($row['delivery_json'], true, 64, JSON_THROW_ON_ERROR);
 commerce_verify($created['order']['status'] === 'payment_pending' && $created['payment']['url'] === 'https://qr.nspk.ru/' . $row['payment_id'] . '?type=02', 'Checkout creates a pending order and usable SBP link.');
 commerce_verify($created['order']['totalAmount'] === 380000 && $created['order']['deliveryAmount'] === 0 && $delivery['shippingAmount'] === 34567, 'The bank total contains goods only while the receiver-paid estimate is stored separately.');
-commerce_verify($delivery === ['city' => 'Москва', 'point' => 'MSK1', 'address' => 'Тестовая улица, 1', 'quoteId' => $shipping['quoteId'], 'shippingAmount' => 34567, 'tariffCode' => 136, 'estimated' => true], 'Persisted delivery replaces all forged destination fields with the verified quote.');
+commerce_verify($delivery === ['city' => 'Москва', 'point' => 'MSK1', 'address' => 'Тестовая улица, 1', 'quoteId' => $shipping['quoteId'], 'shippingAmount' => 34567, 'tariffCode' => 136, 'estimated' => true, 'deliveryMode' => 'cdek_receiver'], 'Persisted delivery replaces all forged destination fields and records the payment mode.');
 commerce_verify(count($cdekCalls) === $cdekCount, 'Checkout validates its persisted quote without any further CDEK request.');
 $inits = array_values(array_filter($bankCalls, static fn(array $call): bool => $call[0] === 'Init'));
 commerce_verify(count($inits) === 1 && $inits[0][1]['Amount'] === 380000, 'Exactly one bank Init charges the goods total.');
@@ -232,5 +258,113 @@ commerce_verify(!mahara_payments_public_config()['enabled'], 'Receiver-paid chec
 $disabledRequest['requestId'] = commerce_uuid();
 commerce_error(503, static fn() => mahara_payments_create($disabledRequest), 'Disabled shipping configuration also blocks a new checkout');
 commerce_verify(commerce_state() === $before && commerce_balance($productId) === 10, 'Disabled shipping creates no order, reservation or provider request.');
+
+// Prepaid delivery uses the saved provider quote, never a browser-supplied price.
+$shippingPrice = 797.15;
+$GLOBALS['mahara_shipping_test_config'] = require dirname(__DIR__) . '/tools/cdek-prepaid.example.php';
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_prepaid';
+$before = commerce_state();
+$pendingQuote = mahara_payments_quote($items);
+commerce_verify($pendingQuote['subtotalAmount'] === 380000 && $pendingQuote['deliveryAmount'] === null && $pendingQuote['totalAmount'] === null && $pendingQuote['deliveryPending'] === true && $pendingQuote['shippingQuoteId'] === null, 'Prepaid checkout without a shipping quote has no payable total or fake zero delivery.');
+commerce_verify(commerce_state() === $before, 'An unfinished prepaid quote creates no order, reservation or provider request.');
+$prepaidShipping = mahara_shipping_quote(['items' => $items, 'pointCode' => 'MSK1']);
+commerce_verify($prepaidShipping['amount'] === 79715 && $prepaidShipping['packagingCode'] === 'CARTON_BOX_L_12_KILOS' && $prepaidShipping['packagingAmount'] === 18190, 'The public CDEK quote includes the L box in the final price, separate from the base delivery rate.');
+$before = commerce_state();
+$prepaidQuote = mahara_payments_quote($items, $prepaidShipping['quoteId']);
+commerce_verify($prepaidQuote['subtotalAmount'] === 380000 && $prepaidQuote['deliveryAmount'] === 79715 && $prepaidQuote['totalAmount'] === 459715 && $prepaidQuote['deliveryPending'] === false && $prepaidQuote['shippingQuoteId'] === $prepaidShipping['quoteId'], 'Final prepaid quote includes the exact persisted CDEK amount once.');
+commerce_verify(commerce_state() === $before, 'Finalizing the payable total validates the quote locally without calling providers.');
+$prepaidRequest = commerce_request($items, $prepaidShipping['quoteId'], 459715);
+$prepaidCreated = mahara_payments_create($prepaidRequest);
+$prepaidRow = mahara_payments_row($prepaidCreated['order']['id']);
+$prepaidDelivery = json_decode($prepaidRow['delivery_json'], true, 64, JSON_THROW_ON_ERROR);
+commerce_verify($prepaidCreated['order']['totalAmount'] === 459715 && $prepaidCreated['order']['deliveryAmount'] === 79715 && $prepaidCreated['order']['deliveryMode'] === 'cdek_prepaid' && $prepaidDelivery['shippingAmount'] === 79715 && $prepaidDelivery['deliveryMode'] === 'cdek_prepaid', 'Stored order and public order view retain the charged delivery, mode and total.');
+commerce_verify($prepaidDelivery['packagingCode'] === 'CARTON_BOX_L_12_KILOS' && $prepaidDelivery['packagingAmount'] === 18190, 'The order records the packaging component of the detailed provider total.');
+commerce_verify($prepaidDelivery['point'] === 'MSK1' && $prepaidDelivery['address'] === 'Тестовая улица, 1', 'Prepaid order replaces forged destination with the persisted provider snapshot.');
+commerce_verify($prepaidDelivery['package'] == ['weight' => 1600, 'length' => 31, 'width' => 25, 'height' => 38], 'Shipping staff can retrieve the single L box calculated for two hoodies.');
+$prepaidInits = array_values(array_filter($bankCalls, static fn(array $call): bool => $call[0] === 'Init' && $call[1]['OrderId'] === $prepaidRow['number']));
+commerce_verify(count($prepaidInits) === 1 && $prepaidInits[0][1]['Amount'] === 459715, 'One bank Init charges goods plus the quoted delivery.');
+$prepaidReceipt = $prepaidInits[0][1]['Receipt']['Items'];
+$services = array_values(array_filter($prepaidReceipt, static fn(array $item): bool => $item['PaymentObject'] === 'service'));
+commerce_verify(count($prepaidReceipt) === 2 && count($services) === 1 && $services[0]['Price'] === 79715 && $services[0]['Amount'] === 79715 && $services[0]['Quantity'] === 1 && $services[0]['PaymentMethod'] === 'full_prepayment', 'The prepaid receipt contains one delivery service at the charged price.');
+commerce_verify(array_sum(array_column($prepaidReceipt, 'Amount')) === $prepaidInits[0][1]['Amount'], 'All receipt positions sum exactly to the bank Init amount.');
+commerce_verify(count($cdekCalls) === $before['cdekCalls'] && commerce_balance($productId) === 10 && mahara_payments_reserved($productId, 'S') === 2, 'Prepaid creation uses no new CDEK request and reserves only goods, without stock write-off.');
+
+// Historical orders remain historical after switching mode and disabling estimates.
+$legacyBefore = mahara_payments_row($row['id']);
+$legacyRetry = mahara_payments_create($request);
+commerce_verify($legacyRetry['order']['id'] === $row['id'] && $legacyRetry['order']['deliveryAmount'] === 0 && $legacyRetry['order']['totalAmount'] === 380000, 'An old receiver-paid retry stays goods-only under current prepaid configuration.');
+$legacyAfter = mahara_payments_row($row['id']);
+commerce_verify($legacyAfter['delivery_json'] === $legacyBefore['delivery_json'] && $legacyAfter['request_payload'] === $legacyBefore['request_payload'] && $legacyAfter['legal_version'] === $legacyBefore['legal_version'], 'Old destination, request and accepted legal snapshot are not rewritten.');
+mahara_query('UPDATE shipping_quotes SET expires_at=? WHERE id=?', [time() - 1, $prepaidShipping['quoteId']]);
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_receiver';
+$GLOBALS['mahara_shipping_test_config']['estimate_enabled'] = false;
+$beforeRetry = commerce_state();
+$prepaidRetry = mahara_payments_create($prepaidRequest);
+$prepaidAfter = mahara_payments_row($prepaidRow['id']);
+commerce_verify($prepaidRetry['order']['id'] === $prepaidRow['id'] && $prepaidRetry['accessToken'] === $prepaidCreated['accessToken'] && $prepaidRetry['order']['totalAmount'] === 459715 && $prepaidRetry['order']['deliveryAmount'] === 79715, 'Prepaid retry after mode change and quote expiry recovers the original payable snapshot.');
+commerce_verify($prepaidAfter['delivery_json'] === $prepaidRow['delivery_json'] && $prepaidAfter['items_json'] === $prepaidRow['items_json'] && $prepaidAfter['request_payload'] === $prepaidRow['request_payload'], 'Recovery never recalculates or rewrites an existing prepaid order.');
+commerce_verify(count(array_filter($bankCalls, static fn(array $call): bool => $call[0] === 'Init' && $call[1]['OrderId'] === $prepaidRow['number'])) === 1 && count($cdekCalls) === $beforeRetry['cdekCalls'] && mahara_payments_reserved($productId, 'S') === 2, 'Recovery does not initialize, recalculate or reserve a second time.');
+commerce_verify(array_sum(array_column(mahara_payments_receipt($prepaidAfter)['Items'], 'Amount')) === 459715 && count(mahara_payments_receipt($legacyAfter)['Items']) === 1, 'Receipt reconstruction uses saved delivery amounts for both historical modes.');
+
+// Even after a mode switch, the bank must confirm the full amount including delivery.
+$confirmed = $bank[$prepaidRow['payment_id']];
+$confirmed['Status'] = 'CONFIRMED';
+$goodsOnly = $confirmed; $goodsOnly['Amount'] = 380000;
+$goodsOnly['Token'] = mahara_tbank_token($goodsOnly, 'fixture-password');
+commerce_error(409, static fn() => mahara_payments_notification($goodsOnly), 'A goods-only confirmation cannot settle a prepaid order');
+commerce_verify(mahara_payments_row($prepaidRow['id'])['status'] === 'payment_pending' && commerce_balance($productId) === 10 && mahara_payments_reserved($productId, 'S') === 2, 'An underpayment leaves the reservation intact.');
+$bank[$prepaidRow['payment_id']] = $confirmed;
+$confirmed['Token'] = mahara_tbank_token($confirmed, 'fixture-password');
+mahara_payments_notification($confirmed);
+mahara_payments_notification($confirmed);
+commerce_verify(mahara_payments_row($prepaidRow['id'])['status'] === 'paid' && commerce_balance($productId) === 8 && mahara_payments_reserved($productId, 'S') === 0, 'Repeated full confirmations settle the order and deduct the two hoodies exactly once.');
+
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_prepaid';
+$GLOBALS['mahara_shipping_test_config']['estimate_enabled'] = true;
+$freshPrepaid = mahara_shipping_quote(['items' => $items, 'pointCode' => 'MSK1']);
+$wrongTotal = commerce_request($items, $freshPrepaid['quoteId'], 380000);
+$before = commerce_state();
+commerce_error(409, static fn() => mahara_payments_create($wrongTotal), 'Goods-only expected total cannot underpay prepaid delivery');
+commerce_verify(commerce_state() === $before, 'Wrong prepaid total creates no order, reservation or provider request.');
+foreach ([380000 + 57500, 459715 + 18190] as $incorrectTotal) {
+    $incorrectRequest = commerce_request($items, $freshPrepaid['quoteId'], $incorrectTotal);
+    commerce_error(409, static fn() => mahara_payments_create($incorrectRequest), 'Neither a base-only tariff nor a double-counted box may reach payment');
+}
+commerce_verify(commerce_state() === $before, 'Incorrect shipping totals never call either provider or reserve stock.');
+$wrongCart = commerce_request($changedItems, $freshPrepaid['quoteId'], 269715);
+commerce_error(409, static fn() => mahara_payments_create($wrongCart), 'Prepaid shipping quote cannot be reused for a different cart');
+commerce_verify(commerce_state() === $before, 'Prepaid cart mismatch is rejected before any financial side effect.');
+$changedSettings = commerce_request($items, $freshPrepaid['quoteId'], 459715);
+$mIndex = array_search('M', array_column($GLOBALS['mahara_shipping_test_config']['single_box_rules'], 'size'), true);
+commerce_verify($mIndex !== false, 'The sample configuration includes an M box.');
+$GLOBALS['mahara_shipping_test_config']['single_box_rules'][$mIndex]['max_by_category']['hoodie'] = 2;
+commerce_error(409, static fn() => mahara_payments_create($changedSettings), 'A change to the M box hoodie limit invalidates the previously quoted L box');
+commerce_verify(commerce_state() === $before, 'A stale parcel rule cannot create an order, reserve stock or initiate payment.');
+$GLOBALS['mahara_shipping_test_config']['single_box_rules'][$mIndex]['max_by_category']['hoodie'] = 1;
+$GLOBALS['mahara_shipping_test_config']['origin_city_code'] = 137;
+commerce_error(409, static fn() => mahara_payments_create($changedSettings), 'Prepaid quote is invalid after sender settings change');
+commerce_verify(commerce_state() === $before, 'Changed shipping settings fail locally before order creation.');
+$GLOBALS['mahara_shipping_test_config']['origin_city_code'] = 44;
+mahara_query('UPDATE shipping_quotes SET expires_at=? WHERE id=?', [time() - 1, $freshPrepaid['quoteId']]);
+$expiredPrepaid = commerce_request($items, $freshPrepaid['quoteId'], 459715);
+commerce_error(409, static fn() => mahara_payments_create($expiredPrepaid), 'A new prepaid order rejects an expired quote');
+commerce_verify(commerce_state() === $before, 'Expired prepaid quote creates no order, reservation or provider request.');
+$GLOBALS['mahara_shipping_test_config']['estimate_enabled'] = false;
+commerce_verify(!mahara_shipping_public_config()['enabled'] && !mahara_payments_public_config()['enabled'], 'Prepaid delivery cannot operate in point-only mode.');
+commerce_error(503, static fn() => mahara_payments_create(commerce_request($items, $freshPrepaid['quoteId'], 459715)), 'Disabled prepaid estimation blocks new checkout');
+commerce_verify(commerce_state() === $before, 'Missing prepaid calculation is never silently treated as free delivery.');
+
+// A provider-confirmed zero price is different from an unknown or receiver-paid fee.
+$GLOBALS['mahara_shipping_test_config']['estimate_enabled'] = true; $shippingPrice = 0;
+$zeroShipping = mahara_shipping_quote(['items' => $items, 'pointCode' => 'MSK1']);
+commerce_verify($zeroShipping['packagingAmount'] === 0 && $zeroShipping['packagingCode'] === 'CARTON_BOX_L_12_KILOS', 'An explicitly free box is still identified in a zero-price CDEK quote.');
+$zeroQuote = mahara_payments_quote($items, $zeroShipping['quoteId']);
+commerce_verify($zeroQuote['deliveryAmount'] === 0 && $zeroQuote['totalAmount'] === 380000 && $zeroQuote['deliveryPending'] === false, 'A verified zero delivery price can finalize prepaid checkout.');
+$zeroCreated = mahara_payments_create(commerce_request($items, $zeroShipping['quoteId'], 380000));
+$zeroRow = mahara_payments_row($zeroCreated['order']['id']);
+commerce_verify($zeroCreated['order']['deliveryMode'] === 'cdek_prepaid' && $zeroCreated['order']['deliveryAmount'] === 0, 'Zero-priced prepaid delivery is not relabeled as receiver-paid.');
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_receiver';
+commerce_verify(mahara_payments_view($zeroRow)['order']['deliveryMode'] === 'cdek_prepaid', 'Historical zero-priced delivery keeps its saved mode after configuration changes.');
+commerce_verify(count(mahara_payments_receipt($zeroRow)['Items']) === 1 && array_sum(array_column(mahara_payments_receipt($zeroRow)['Items'], 'Amount')) === 380000, 'Zero shipping does not add a zero-price receipt position and the receipt remains balanced.');
 
 echo 'Commerce integration checks passed: ' . $checks . PHP_EOL;

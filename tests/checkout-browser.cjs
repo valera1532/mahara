@@ -29,14 +29,30 @@ const points = [point,
   ...Array.from({ length: 7 }, (_, index) => ({ code: `MSK${index + 4}`, city: 'Москва', cityCode: 44, address: `Примерный проезд, ${index + 4}`, name: `Пункт выдачи ${index + 4}` })),
 ];
 
-function quote(items) {
-  const rows = items.map(item => ({ ...item, title: 'Худи MAHARA Black', image: 'assets/images/black-hoodie.webp', unitAmount: fixture.unitAmount, amount: fixture.unitAmount * item.qty }));
+function quote(items, unitAmount = fixture.unitAmount) {
+  const rows = items.map(item => ({ ...item, title: 'Худи MAHARA Black', image: 'assets/images/black-hoodie.webp', unitAmount, amount: unitAmount * item.qty }));
   const subtotalAmount = rows.reduce((sum, item) => sum + item.amount, 0);
   return { items: rows, subtotalAmount, deliveryAmount: 0, totalAmount: subtotalAmount, currency: 'RUB' };
 }
 
 function order() {
   return { order: { id: 'local-order-1', number: 'MH-TEST-1', status: fixture.orderStatus, totalAmount: fixture.unitAmount, currency: 'RUB', createdAt: Math.floor(Date.now() / 1000) }, payment: { url: fixture.paymentUrl, qrSvg: fixture.paymentUnavailable ? null : '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><rect width="240" height="240" fill="white"/><path d="M20 20h60v60H20zM160 20h60v60h-60zM20 160h60v60H20zM105 105h30v30h-30z" fill="black"/></svg>', expiresAt: fixture.paymentExpiresAt || new Date(Date.now() + 1200000).toISOString() } };
+}
+
+async function choosePickup(page, code) {
+  await page.locator('[data-point-trigger]').click();
+  await page.locator(`[data-point-code="${code}"]`).click();
+}
+
+// Pause the mock provider while the browser is rendering its loading state.
+const shippingHolds = new WeakMap();
+async function whileShippingPending(page, verify, trigger) {
+  const gate = Promise.withResolvers();
+  shippingHolds.set(page, gate.promise);
+  try {
+    const [request] = await Promise.all([page.waitForRequest('**/api/shipping/quote'), trigger?.()]);
+    await verify(request.postDataJSON());
+  } finally { shippingHolds.delete(page); gate.resolve(); }
 }
 
 async function fill(page) {
@@ -46,8 +62,7 @@ async function fill(page) {
   await page.locator('#customer-email').fill('customer@example.ru');
   await page.locator('#delivery-city').fill('Москва');
   await page.locator('[data-city-code="44"]').click();
-  await page.locator('[data-point-trigger]').click();
-  await page.locator('[data-point-code="MSK1"]').click();
+  await choosePickup(page, 'MSK1');
   if (fixture.shippingEstimateEnabled === false) await page.locator('[data-shipping-status]').filter({ hasText: 'Пункт выдачи подтверждён' }).waitFor();
   else await page.locator('[data-shipping-period]').waitFor({ state: 'visible' });
   await page.locator('#accepted-terms').check();
@@ -102,6 +117,7 @@ async function run() {
       }
       else if (pathname === '/api/shipping/points') body = { points };
       else if (pathname === '/api/shipping/quote') {
+        await shippingHolds.get(request.frame().page());
         const quoteNumber = ++fixture.shippingQuotes;
         const requestBody = request.postDataJSON(); fixture.shippingRequests.push(requestBody);
         const requestedPoint = points.find(item => item.code === requestBody.pointCode);
@@ -157,13 +173,54 @@ async function run() {
         equal(contactRequests.length, 0, 'Invalid recipient names send no order request');
       }
       await firstName.fill('李'); await lastName.fill('О’Нил');
+      const phone = contactPage.locator('#customer-phone');
+      equal(await phone.inputValue(), '+7 (999) 123-45-67', 'The primary phone is masked even when filled in one operation');
+      await phone.press('ControlOrMeta+a'); await phone.press('Backspace');
+      equal(await phone.inputValue(), '', 'The entire phone including the prefix can be cleared');
+      await phone.pressSequentially('89880000000');
+      equal(await phone.inputValue(), '+7 (988) 000-00-00', 'Typing a domestic number digit by digit replaces the leading 8 with +7');
+      await phone.evaluate(input => input.setSelectionRange(2, 2));
+      await phone.press('Backspace');
+      equal(await phone.inputValue(), '+7 (988) 000-00-00', 'Deleting just the prefix cannot turn the local number into a different country code');
+      await phone.evaluate(input => input.setSelectionRange(13, 13));
+      await phone.press('Backspace'); await phone.press('0');
+      equal(await phone.inputValue(), '+7 (988) 000-00-00', 'Backspace across a separator keeps the caret in the edited group');
+      await phone.evaluate(input => input.setSelectionRange(4, 7));
+      await contactPage.keyboard.insertText('999');
+      equal(await phone.inputValue(), '+7 (999) 000-00-00', 'Replacing a selected area code leaves the rest of the phone intact');
+      await phone.fill('+7 999 123-45-6'); await submit.click();
+      check(await phone.evaluate(input => !input.validity.valid), 'A Russian number missing its last digit is invalid');
+      equal(contactRequests.length, 0, 'An incomplete phone cannot create an order');
+      await phone.fill('+1 202 555 0143');
+      equal(await phone.inputValue(), '+1 202 555 0143', 'Explicit international prefixes are preserved');
+      for (const raw of ['9991234567', '79991234567', '+79991234567']) {
+        await phone.press('ControlOrMeta+a'); await phone.press('Backspace');
+        // Insert the complete number at once without touching the system clipboard.
+        await contactPage.keyboard.insertText(raw);
+        equal(await phone.inputValue(), '+7 (999) 123-45-67', 'A pasted number with ten digits, 7 or +7 gets a single Russian prefix');
+      }
       equal(await method.inputValue(), '', 'Preferred contact defaults to no preference');
       check(await value.isHidden() && await value.isDisabled(), 'No preference requires no additional contact');
+      // Older browsers display the OS picker. The selectOption tests below cover that fallback.
+      if (await contactPage.evaluate(() => CSS.supports('appearance', 'base-select'))) {
+        await method.click();
+        check(await method.evaluate(node => node.matches(':open') && node.options[1].getBoundingClientRect().width > 0), 'Click opens the styled native contact picker');
+        await contactPage.screenshot({ path: path.join(previewDirectory, 'contact-picker-390.png'), animations: 'disabled' });
+        await contactPage.keyboard.press('Escape');
+        check(await method.evaluate(node => !node.matches(':open') && node.value === ''), 'Escape dismisses the picker without changing the contact method');
+        await method.press('Space'); await contactPage.keyboard.press('ArrowDown'); await contactPage.keyboard.press('Enter');
+        equal(await method.inputValue(), 'telegram', 'Keyboard navigation selects Telegram in the contact picker');
+        check(await value.isVisible() && await value.evaluate(node => node.required && !node.disabled), 'Keyboard selection activates the required messenger contact field');
+        equal(contactRequests.length, 0, 'Confirming a contact method with Enter never submits the order');
+        await method.selectOption('');
+      }
       const sendContact = async (expectedMethod, expectedValue) => {
         const previousCount = contactRequests.length;
+        const displayedPhone = await phone.inputValue();
         await submit.click(); await contactPage.locator('[data-error]').filter({ hasText: 'Тест: заказ не создан.' }).waitFor();
         equal(contactRequests.length, previousCount + 1, 'Valid customer details submit exactly one request');
-        equal(contactRequests.at(-1).customer, { firstName: '李', lastName: 'О’Нил', email: 'customer@example.ru', phone: await contactPage.locator('#customer-phone').inputValue(), contactMethod: expectedMethod, contactValue: expectedValue }, 'Checkout submits only separate names and the selected preferred contact');
+        equal(contactRequests.at(-1).customer, { firstName: '李', lastName: 'О’Нил', email: 'customer@example.ru', phone: displayedPhone.replace(/[ ()-]/g, ''), contactMethod: expectedMethod, contactValue: expectedValue }, 'Checkout submits a canonical primary phone without reformatting the preferred messenger contact');
+        equal(await phone.inputValue(), displayedPhone, 'A proven rejection restores the masked primary phone');
         equal(await method.inputValue(), expectedMethod, 'A proven rejection restores the preferred contact method');
         if (['telegram', 'whatsapp', 'max'].includes(expectedMethod)) equal(await value.inputValue(), expectedValue, 'A proven rejection restores the messenger contact');
       };
@@ -184,8 +241,9 @@ async function run() {
       await method.selectOption('phone');
       check(await value.isHidden() && await value.isDisabled(), 'Phone preference uses the primary field without a second input');
       check((await contactPage.locator('#contact-method-help').textContent()).includes('телефон, указанный выше'), 'Phone preference explains its source');
-      await contactPage.locator('#customer-phone').fill('+7 999 111-22-33');
-      await sendContact('phone', '+7 999 111-22-33');
+      await phone.fill('+7 999 111-22-33');
+      equal(await phone.inputValue(), '+7 (999) 111-22-33', 'Phone preference also masks edits to the primary field');
+      await sendContact('phone', '+79991112233');
       await method.selectOption('email'); await sendContact('email', 'customer@example.ru');
       await method.selectOption(''); await sendContact('', '');
       await method.selectOption('telegram');
@@ -198,6 +256,10 @@ async function run() {
       for (const width of [1440, 390, 320]) {
         await contactPage.setViewportSize({ width, height: 1050 });
         await contactPage.locator('.checkout-section').first().screenshot({ path: path.join(previewDirectory, `contacts-${width}.png`), animations: 'disabled' });
+        const [box, terms, privacy] = await Promise.all(['#accepted-terms', '[data-consent-copy]', '[data-privacy-copy] a']
+          .map(selector => contactPage.locator(selector).boundingBox()));
+        check(Math.abs(box.y + box.height / 2 - terms.y - terms.height / 2) < 1, `${width}px: consent checkbox is centered on its label`);
+        check(Math.abs(terms.x - privacy.x) < 1 && privacy.x + privacy.width <= width, `${width}px: privacy link lines up with the terms and fits the viewport`);
       }
       equal(contactErrors, [], 'Contact selection, validation and rejected-request recovery have no browser errors');
     } finally { await contactContext.close(); }
@@ -260,6 +322,9 @@ async function run() {
     check(await page.locator('#accepted-terms').isEnabled(), 'Enabled checkout with valid legal URLs retains normal consent');
     const cityInput = page.locator('#delivery-city');
     const suggestions = page.locator('[data-city-suggestions]');
+    const beforeCitySearch = fixture.shippingQuotes;
+    equal(await page.locator('[data-calculate-shipping]').count(), 0, 'Checkout has no manual shipping calculation button');
+    check(await page.locator('[data-shipping-retry]').isHidden(), 'The retry action stays hidden before choosing a pickup point');
     const beforeShortQuery = fixture.cityRequests.length;
     await cityInput.fill('М'); await delay(450);
     equal(fixture.cityRequests.length, beforeShortQuery, 'A one-letter city query sends no provider request');
@@ -290,9 +355,12 @@ async function run() {
     await delay(1050);
     equal(await page.locator('[data-city-code="99"]').count(), 0, 'An older city response cannot replace the latest search');
     check(await page.locator('[data-city-code="44"]').isVisible(), 'The current city suggestions survive an older canceled request');
+    equal(fixture.shippingQuotes, beforeCitySearch, 'City searches and selecting a city alone never request a shipping quote');
     await fill(page);
+    equal(fixture.shippingQuotes, beforeCitySearch + 1, 'Selecting a pickup point calculates delivery exactly once');
+    check(await page.locator('[data-shipping-retry]').isHidden(), 'A successful estimate needs no confirmation button');
     const pointTrigger = page.locator('[data-point-trigger]'); const pointPanel = page.locator('[data-point-panel]'); const pointSearch = page.locator('#shipping-point-search');
-    const choosePoint = async code => { await pointTrigger.click(); await page.locator(`[data-point-code="${code}"]`).click(); };
+    const choosePoint = code => choosePickup(page, code);
     await pointTrigger.click();
     equal(await page.locator('[data-point-code]').count(), points.length, 'PVZ picker displays the server-provided points');
     check(await pointSearch.evaluate(node => node === document.activeElement), 'Opening the PVZ picker focuses its labeled search field');
@@ -368,14 +436,18 @@ async function run() {
     check(fixture.created[0].delivery.quoteId.startsWith('local-shipping-quote-'), 'Submitted order carries the server delivery quote ID');
     check(await page.locator('[data-order]').isHidden(), 'Conflict never presents payment as created');
 
-    fixture.shippingExpiresIn = .25;
-    await page.locator('[data-calculate-shipping]').click();
-    await page.locator('[data-shipping-status]').filter({ hasText: 'Расчёт устарел' }).waitFor();
-    check(await page.locator('[data-submit]').isDisabled(), 'Expired shipping quote disables payment');
+    fixture.shippingExpiresIn = .7;
+    await choosePoint('MSK1'); await page.locator('[data-shipping-period]').waitFor({ state: 'visible' });
     fixture.shippingExpiresIn = 1200;
-    await page.locator('[data-calculate-shipping]').click();
+    const beforeEstimateRenewal = fixture.shippingQuotes;
+    await whileShippingPending(page, async request => {
+      equal(request, { items: cart, pointCode: 'MSK1' }, 'Receiver-paid estimate renews automatically for the selected pickup point');
+      check(await page.locator('[data-submit]').isDisabled(), 'Expired shipping quote disables payment while the new estimate is pending');
+      check(await page.locator('[data-shipping-retry]').isHidden(), 'Renewing the estimate does not require user action');
+    });
     await page.locator('[data-submit]').waitFor({ state: 'visible' });
     await page.waitForFunction(() => !document.querySelector('[data-submit]').disabled);
+    equal(fixture.shippingQuotes, beforeEstimateRenewal + 1, 'Expiry performs only one automatic estimate renewal');
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: path.join(previewDirectory, 'desktop.png'), fullPage: true });
     for (const width of [390, 320]) {
@@ -528,8 +600,8 @@ async function run() {
       equal(fixture.created.length, 3, 'Order lookup and link recovery never create another payment order');
     } finally { await recoveryContext.close(); }
 
-    // The fake server accepts and reserves once, then loses the response. A new
-    // shipping calculation and reload must replay the exact persisted POST,
+    // The fake server accepts and reserves once, then loses the response. A
+    // late pickup change and reload must preserve the exact persisted POST,
     // never build another request from the latest quote or the changed cart.
     const pendingContext = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' });
     const pendingRequests = []; const acceptedRequests = new Map(); let reservedUnits = 0;
@@ -572,13 +644,13 @@ async function run() {
       check(await pendingPage.locator('[data-checkout]').isHidden(), 'Unknown creation result hides the editable form');
       const pendingBody = JSON.parse(saved.payload); expiredQuoteId = pendingBody.delivery.quoteId;
       const quotesBefore = fixture.shippingQuotes;
-      // Simulate a late/recalculated quote without replacing the pending POST.
-      await pendingPage.evaluate(() => document.querySelector('[data-calculate-shipping]').click());
-      await pendingPage.waitForFunction(() => document.querySelector('[data-calculate-shipping]').textContent === 'Рассчитать ещё раз');
-      equal(fixture.shippingQuotes, quotesBefore + 1, 'The regression actually obtains a distinct shipping quote after the lost response');
+      await pendingPage.locator('#shipping-point').dispatchEvent('change');
+      await delay(100);
+      equal(fixture.shippingQuotes, quotesBefore, 'A pickup change cannot start a recalculation while order creation is uncertain');
+      equal(await pendingPage.evaluate(() => JSON.parse(sessionStorage.getItem('maharaCheckoutAttempt'))), saved, 'A late change preserves the immutable pending checkout attempt');
       await pendingPage.locator('[data-retry]').click();
       await pendingPage.locator('[data-error]').filter({ hasText: 'Не удалось подтвердить создание заказа' }).waitFor();
-      equal(pendingRequests[1], pendingRequests[0], 'A replacement quote never changes the pending request ID or payload');
+      equal(pendingRequests[1], pendingRequests[0], 'A late pickup change never changes the pending request ID or payload');
       const changedCart = [{ id: 'hoodie-black', size: 'L', qty: 2 }];
       await pendingPage.evaluate(items => localStorage.setItem('maharaCart', JSON.stringify(items)), changedCart);
       const quotesBeforeReload = fixture.shippingQuotes;
@@ -625,7 +697,8 @@ async function run() {
       equal(await rejectedPage.locator('#customer-first-name').inputValue(), 'Иван', 'Rejected recovery restores the entered first name');
       equal(await rejectedPage.locator('#customer-last-name').inputValue(), 'Тестов', 'Rejected recovery restores the entered last name');
       equal(await rejectedPage.locator('#customer-email').inputValue(), 'customer@example.ru', 'Rejected recovery restores the entered email');
-      equal(await rejectedPage.locator('#customer-phone').inputValue(), '+7 999 123-45-67', 'Rejected recovery restores the entered phone');
+      equal(rejectedRequests[0].customer.phone, '+79991234567', 'The persisted checkout request contains the unformatted phone');
+      equal(await rejectedPage.locator('#customer-phone').inputValue(), '+7 (999) 123-45-67', 'Rejected recovery restores the phone mask after a reload');
       equal(await rejectedPage.evaluate(() => JSON.parse(localStorage.getItem('maharaCart'))), cart, 'A proved rejection preserves the cart');
       equal(rejectionReservations, 0, 'No order was reserved for the rejected attempt');
       await fill(rejectedPage); await rejectedPage.locator('[data-submit]').click(); await rejectedPage.locator('[data-order]').waitFor({ state: 'visible' });
@@ -645,7 +718,7 @@ async function run() {
       const pointOnlyPage = await pointOnlyContext.newPage();
       pointOnlyPage.on('pageerror', error => pointOnlyErrors.push(error.message));
       await pointOnlyPage.goto(`${origin}/checkout.html`); await ready(pointOnlyPage); await fill(pointOnlyPage);
-      const confirmPoint = pointOnlyPage.locator('[data-calculate-shipping]');
+      const pointRetry = pointOnlyPage.locator('[data-shipping-retry]');
       const pointStatus = pointOnlyPage.locator('[data-shipping-status]');
       const payment = pointOnlyPage.locator('[data-submit]');
       const confirmed = async () => { await pointStatus.filter({ hasText: 'Пункт выдачи подтверждён' }).waitFor(); await pointOnlyPage.waitForFunction(() => !document.querySelector('[data-submit]').disabled); };
@@ -656,7 +729,7 @@ async function run() {
       check(await pointOnlyPage.locator('[data-shipping-period]').isHidden() && await pointOnlyPage.locator('[data-shipping-disclaimer]').isHidden(), 'Point-only delivery hides estimate dates and price disclaimer');
       equal(await pointOnlyPage.locator('[data-shipping-period]').textContent(), '', 'Point-only response never renders null or invented delivery dates');
       check((await pointOnlyPage.locator('[data-shipping-address]').textContent()).includes(point.address), 'Point-only confirmation displays the trusted PVZ address');
-      equal(await confirmPoint.textContent(), 'Подтвердить ПВЗ ещё раз', 'Point-only action confirms the PVZ instead of calculating delivery');
+      check(await pointRetry.isHidden(), 'Point-only delivery confirms the selected PVZ without asking the shopper to click again');
       check(!(await pointOnlyPage.locator('[data-delivery-note]').textContent()).includes('покажем заранее'), 'Point-only introduction makes no upfront price promise');
       for (const width of [390, 320]) {
         await pointOnlyPage.setViewportSize({ width, height: 844 });
@@ -665,16 +738,18 @@ async function run() {
 
       for (const override of [{ amount: 0 }, { amount: 36000 }, { tariffCode: 136 }, { periodMin: 0 }, { periodMax: 3 }, { estimated: true }, { estimated: undefined }, { point: points[1] }, { expiresAt: Date.now() / 1000 - 1 }]) {
         fixture.shippingQuoteOverride = override;
-        await confirmPoint.click(); await pointStatus.filter({ hasText: 'Не удалось подтвердить пункт выдачи' }).waitFor();
+        await choosePickup(pointOnlyPage, 'MSK1'); await pointStatus.filter({ hasText: 'Не удалось подтвердить пункт выдачи' }).waitFor();
+        check(await pointRetry.isVisible(), 'A rejected confirmation offers a retry');
         check(await payment.isDisabled(), `Point-only rejects incoherent quote fields: ${Object.keys(override).join(', ')}`);
         equal(await pointOnlyPage.locator('[data-delivery-amount]').textContent(), 'Оплачивается СДЭК при получении', 'A rejected point-only response never displays a fake tariff');
       }
       fixture.shippingQuoteOverride = null;
       fixture.shippingQuoteFailure = true;
-      await confirmPoint.click(); await pointStatus.filter({ hasText: 'Не удалось подтвердить пункт выдачи' }).waitFor();
+      await pointRetry.click(); await pointStatus.filter({ hasText: 'Не удалось подтвердить пункт выдачи' }).waitFor();
       check(await payment.isDisabled(), 'A failed PVZ confirmation cannot create an order');
       fixture.shippingQuoteFailure = false;
-      await confirmPoint.click(); await confirmed();
+      await pointRetry.click(); await confirmed();
+      check(await pointRetry.isHidden(), 'A successful retry clears the recovery action');
 
       fixture.quoteDelayByPoint.MSK2 = 400;
       await pointOnlyPage.locator('[data-point-trigger]').click(); await pointOnlyPage.locator('[data-point-code="MSK2"]').click();
@@ -685,21 +760,32 @@ async function run() {
       check((await pointOnlyPage.locator('[data-shipping-address]').textContent()).includes(point.address), 'A stale point-only response cannot restore its old address');
       fixture.quoteDelayByPoint.MSK2 = 0;
 
-      fixture.shippingExpiresIn = .25;
-      await confirmPoint.click(); await pointStatus.filter({ hasText: 'Подтверждение пункта выдачи устарело' }).waitFor();
-      check(await payment.isDisabled(), 'Expired point-only confirmation disables payment');
-      check(await pointOnlyPage.locator('[data-shipping-period]').isHidden(), 'Expiry does not reveal fabricated point-only dates');
+      fixture.shippingExpiresIn = .7;
+      await choosePickup(pointOnlyPage, 'MSK1'); await confirmed();
       fixture.shippingExpiresIn = 1200;
-      await confirmPoint.click(); await confirmed();
+      const beforePointRenewal = fixture.shippingQuotes;
+      await whileShippingPending(pointOnlyPage, async request => {
+        equal(request, { items: cart, pointCode: 'MSK1' }, 'An expired point-only confirmation renews without manual input');
+        check(await payment.isDisabled(), 'Expired point-only confirmation disables payment while renewing');
+        check(await pointRetry.isHidden(), 'Automatic point-only renewal hides the retry action');
+        check(await pointOnlyPage.locator('[data-shipping-period]').isHidden(), 'Expiry does not reveal fabricated point-only dates');
+      });
+      await confirmed();
+      equal(fixture.shippingQuotes, beforePointRenewal + 1, 'Point-only expiry triggers a single new confirmation');
 
       const ordersBeforeCartChange = fixture.created.length;
       const changedCart = [{ ...cart[0], qty: 2 }];
       await pointOnlyPage.evaluate(items => localStorage.setItem('maharaCart', JSON.stringify(items)), changedCart);
-      await payment.click(); await pointOnlyPage.locator('[data-error]').filter({ hasText: 'Корзина изменилась' }).waitFor();
+      const beforeCartRefresh = fixture.shippingQuotes;
+      await whileShippingPending(pointOnlyPage, async request => {
+        equal(request, { items: changedCart, pointCode: 'MSK1' }, 'Detecting a changed cart at submit automatically reconfirms the retained pickup point');
+        check(await payment.isDisabled(), 'Cart changes invalidate the trusted point-only confirmation');
+        check(await pointRetry.isHidden(), 'Cart changes request a fresh PVZ confirmation without a second click');
+      }, () => payment.click());
+      await pointOnlyPage.locator('[data-error]').filter({ hasText: 'Корзина изменилась' }).waitFor();
+      await confirmed();
       equal(fixture.created.length, ordersBeforeCartChange, 'Cart changes cannot use the old point-only confirmation to create an order');
-      check(await payment.isDisabled(), 'Cart changes invalidate the trusted point-only confirmation');
-      equal(await confirmPoint.textContent(), 'Подтвердить пункт выдачи', 'Cart changes request a fresh PVZ confirmation');
-      await confirmPoint.click(); await confirmed();
+      equal(fixture.shippingQuotes, beforeCartRefresh + 1, 'Changing the cart at submit performs one automatic confirmation');
       equal(fixture.shippingRequests.at(-1).items, changedCart, 'Renewed point-only confirmation is bound to the updated cart');
       await payment.click(); await pointOnlyPage.locator('[data-order]').waitFor({ state: 'visible' });
       const submitted = fixture.created.at(-1);
@@ -712,8 +798,266 @@ async function run() {
       fixture.shippingQuoteOverride = null; fixture.shippingQuoteFailure = false; fixture.quoteDelayByPoint.MSK2 = 0;
       await pointOnlyContext.close();
     }
+    const prepaidContext = await browser.newContext({ viewport: { width: 1440, height: 1050 }, reducedMotion: 'reduce' });
+    const prepaid = { price: 1690000, expiresIn: 1200, shippingOverride: null, finalOverride: null, finalFailure: false, delayByPoint: { MSK1: 300 }, created: [], finalRequests: [], shippingRequests: [], saved: new Map(), failCreate: true, savedOrder: null };
+    const prepaidErrors = [];
+    try {
+      await prepaidContext.route('**/api/**', async route => {
+        const request = route.request(); const pathname = new URL(request.url()).pathname;
+        let body; let status = 200;
+        if (pathname === '/api/checkout/config') body = { enabled: true, currency: 'RUB', delivery: { mode: 'cdek_prepaid', label: 'СДЭК — доставка оплачивается при получении отдельно', amount: 0 }, legal: fixture.legal };
+        else if (pathname === '/api/shipping/config') body = { enabled: true, mode: 'cdek_prepaid', estimateEnabled: true };
+        else if (pathname === '/api/shipping/quote') {
+          await shippingHolds.get(request.frame().page());
+          const input = request.postDataJSON(); prepaid.shippingRequests.push(input);
+          const selected = points.find(item => item.code === input.pointCode);
+          body = { quoteId: prepaid.shippingRequests.length.toString(16).padStart(48, '0'), currency: 'RUB', amount: selected.code === 'MSK2' ? 49000 : 36000, tariffCode: 136, periodMin: 2, periodMax: 3, estimated: true, point: selected, expiresAt: new Date(Date.now() + prepaid.expiresIn * 1000).toISOString(), ...prepaid.shippingOverride };
+          prepaid.saved.set(body.quoteId, { ...body, items: input.items });
+        } else if (pathname === '/api/checkout/quote') {
+          const input = request.postDataJSON(); const goods = quote(input.items, prepaid.price);
+          if (!input.shippingQuoteId) body = { ...goods, deliveryAmount: null, totalAmount: null, deliveryPending: true, shippingQuoteId: null };
+          else {
+            const delivery = prepaid.saved.get(input.shippingQuoteId);
+            equal(input.items, delivery.items, 'Prepaid final quote is requested for the cart bound to the CDEK quote');
+            body = { ...goods, deliveryAmount: delivery.amount, totalAmount: goods.subtotalAmount + delivery.amount, deliveryPending: false, shippingQuoteId: delivery.quoteId, ...prepaid.finalOverride };
+            if (prepaid.finalFailure) { status = 503; body = { error: 'Не удалось подтвердить стоимость заказа.' }; }
+            await delay(prepaid.delayByPoint[delivery.point.code] || 0);
+          }
+        } else if (pathname === '/api/checkout/orders' && request.method() === 'POST') {
+          const input = request.postDataJSON(); prepaid.created.push(input);
+          if (!prepaid.savedOrder) {
+            const deliveryAmount = prepaid.saved.get(input.delivery.quoteId).amount;
+            prepaid.savedOrder = { ...order().order, status: 'pending', deliveryMode: 'cdek_prepaid', deliveryAmount, totalAmount: quote(input.items, prepaid.price).subtotalAmount + deliveryAmount };
+          }
+          if (prepaid.failCreate) { prepaid.failCreate = false; status = 503; body = { error: 'Ответ задерживается.' }; }
+          else body = { ...order(), order: prepaid.savedOrder, accessToken: token };
+        } else if (pathname === '/api/checkout/orders/local-order-1') body = { ...order(), order: prepaid.savedOrder };
+        else return routeApi(route);
+        return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+      });
+      await prepaidContext.addInitScript(items => { if (!localStorage.getItem('maharaCart')) localStorage.setItem('maharaCart', JSON.stringify(items)); }, cart);
+      const prepaidPage = await prepaidContext.newPage();
+      prepaidPage.on('pageerror', error => prepaidErrors.push(error.message));
+      // Count when the browser sends the request, before waitForRequest resolves.
+      // The mock server can receive it later, even after the next cart change.
+      prepaidPage.on('request', request => {
+        if (new URL(request.url()).pathname !== '/api/checkout/quote') return;
+        const input = request.postDataJSON();
+        if (input?.shippingQuoteId) prepaid.finalRequests.push(input);
+      });
+      await prepaidPage.route('**/api/checkout/config', route => route.fulfill({ json: { enabled: false, currency: 'RUB', delivery: { mode: 'cdek_prepaid' }, legal: fixture.legal } }), { times: 1 });
+      await prepaidPage.route('**/api/shipping/config', route => route.fulfill({ json: { enabled: false, mode: 'cdek_prepaid', estimateEnabled: true } }), { times: 1 });
+      await prepaidPage.goto(`${origin}/checkout.html`); await ready(prepaidPage);
+      const total = prepaidPage.locator('[data-total]'); const deliveryAmount = prepaidPage.locator('[data-delivery-amount]');
+      const deliveryLabel = prepaidPage.locator('[data-delivery-label]'); const note = prepaidPage.locator('[data-summary-note]');
+      const pay = prepaidPage.locator('[data-submit]'); const retry = prepaidPage.locator('[data-shipping-retry]');
+      const status = prepaidPage.locator('[data-shipping-status]');
+      const money = amount => new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: amount % 100 ? 2 : 0 }).format(amount / 100);
+      const unavailable = async (reason, state = 'idle') => {
+        equal(await total.textContent(), '—', `${reason}: no payable total is shown`);
+        equal(await deliveryAmount.textContent(), state === 'loading' ? 'Рассчитываем…' : 'Не рассчитана', `${reason}: delivery is never shown as free`);
+        equal(await retry.isVisible(), state === 'error', `${reason}: retry is available only for errors`);
+        equal(await deliveryLabel.textContent(), 'Доставка СДЭК', `${reason}: summary clears the previous destination`);
+        check(!(await note.textContent()).includes('упаковка'), `${reason}: summary clears the previous packaging fee`);
+        check(await pay.isDisabled(), `${reason}: payment is disabled`);
+        equal(await prepaidPage.locator('[data-submit-label]').textContent(), 'Оплатить через СБП', `${reason}: button contains no stale amount`);
+      };
+      const calculated = async () => {
+        await status.filter({ hasText: 'Включена в итог заказа' }).waitFor();
+        await prepaidPage.waitForFunction(() => !document.querySelector('[data-submit]').disabled);
+        check(await retry.isHidden(), 'Confirmed shipping has no redundant retry action');
+      };
+      const selectPoint = code => choosePickup(prepaidPage, code);
+      const finalRequest = () => prepaidPage.waitForRequest(request => new URL(request.url()).pathname === '/api/checkout/quote' && Boolean(request.postDataJSON().shippingQuoteId));
+      check(await status.isVisible() && (await status.textContent()).includes('Расчёт доставки временно недоступен'), 'Disabled CDEK explains why the prepaid checkout cannot proceed after refreshing the cart');
+      check(await prepaidPage.locator('#delivery-city').isDisabled() && await pay.isDisabled(), 'Missing CDEK configuration blocks lookup and payment');
+      equal(await total.textContent(), '—', 'Disabled CDEK cannot present a goods-only payable amount');
+      await prepaidPage.reload(); await ready(prepaidPage);
+      await prepaidPage.locator('#accepted-terms').check(); await unavailable('Before selecting a PVZ');
+      equal(await prepaidPage.locator('[data-calculate-shipping]').count(), 0, 'Prepaid checkout does not require a separate calculation button');
+      equal(prepaid.shippingRequests.length, 0, 'No prepaid tariff is requested before choosing a pickup point');
+      equal(await prepaidPage.locator('[data-subtotal]').textContent(), money(prepaid.price), 'Goods subtotal remains available before CDEK returns its tariff');
+      const mediumBox = { packagingCode: 'CARTON_BOX_M', packagingAmount: 7500 };
+      prepaid.shippingOverride = mediumBox;
+      const finalRequested = finalRequest();
+      const filling = fill(prepaidPage); await finalRequested; await unavailable('While authoritative total is pending', 'loading'); await filling; await calculated();
+      equal(prepaid.shippingRequests, [{ items: cart, pointCode: 'MSK1' }], 'Choosing a PVZ automatically requests a single tariff');
+      equal(prepaid.finalRequests.length, 1, 'The first tariff automatically updates the payable total once');
+      prepaid.delayByPoint.MSK1 = 0;
+      equal(await deliveryLabel.textContent(), 'Доставка СДЭК · Москва', 'The prepaid summary names the confirmed destination');
+      check((await note.textContent()).includes(`В том числе упаковка — ${money(7500)}`), 'Box cost is disclosed as part of the quoted delivery amount');
+      check((await status.textContent()).includes(`Доставка с упаковкой — ${money(36000)}`), 'The complete delivery fee is visible by the pickup point on mobile');
+      check(!(await prepaidPage.locator('[data-checkout]').innerText()).includes('CARTON_BOX'), 'Packaging service identifiers are never shown to the customer');
+      equal(await deliveryAmount.textContent(), money(36000), 'Prepaid summary displays the calculated CDEK amount');
+      equal(await total.textContent(), money(prepaid.price + 36000), 'Prepaid total equals goods plus delivery');
+      check((await prepaidPage.locator('[data-submit-label]').textContent()).includes(money(prepaid.price + 36000)), 'Payment button includes delivery in the final amount');
+      check(!(await prepaidPage.locator('[data-checkout]').innerText()).includes('при получении'), 'Prepaid checkout never tells the customer to pay delivery on receipt');
+      check(await prepaidPage.locator('[data-shipping-disclaimer]').isHidden(), 'Prepaid checkout hides the receiver-only estimate disclaimer');
+      for (const width of [1440, 390, 320]) {
+        await prepaidPage.setViewportSize({ width, height: 1050 });
+        await prepaidPage.evaluate(() => window.scrollTo({ top: 0, behavior: 'instant' }));
+        check(await prepaidPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), `${width}px: prepaid totals fit the viewport`);
+        await prepaidPage.screenshot({ path: path.join(previewDirectory, `prepaid-${width}.png`), fullPage: true });
+      }
+      const settlement = 'посёлок Воскресенское, Новомосковский административный округ';
+      prepaid.shippingOverride = { point: { ...points[1], city: settlement } };
+      prepaid.delayByPoint.MSK2 = 250;
+      await selectPoint('MSK2'); await unavailable('Changing the PVZ', 'loading'); await calculated();
+      equal([prepaid.shippingRequests.length, prepaid.finalRequests.length], [2, 2], 'A new PVZ requests exactly one new shipping price and final total');
+      equal(await deliveryLabel.textContent(), `Доставка СДЭК · ${settlement}`, 'The confirmed pickup settlement replaces the previous destination, even when the search text differs');
+      check(!(await note.textContent()).includes('упаковка') && !(await status.textContent()).includes('с упаковкой'), 'A quote without a box clears the old package details');
+      check(await prepaidPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'A long settlement name fits the 320px checkout');
+      equal(await total.textContent(), money(prepaid.price + 49000), 'A different PVZ recalculates the complete payable amount');
+      prepaid.delayByPoint.MSK2 = 0;
+      const finalCount = prepaid.finalRequests.length;
+      const noTariff = 'Для этого пункта нет доступного тарифа по договору магазина. Выберите другой пункт СДЭК.';
+      await prepaidPage.route('**/api/shipping/quote', route => route.fulfill({ status: 409, json: { error: noTariff } }), { times: 1 });
+      await selectPoint('MSK2'); await status.filter({ hasText: noTariff }).waitFor(); await unavailable('CDEK returned no available tariff', 'error');
+      equal((await retry.textContent()).trim(), 'Повторить', 'The only delivery action after a failed quote is a retry');
+      check(await prepaidPage.locator('[data-shipping-period]').isHidden(), 'A failed recalculation clears the previous delivery promise');
+      for (const invalid of [
+        { amount: null }, { amount: -1 }, { amount: .5 }, { amount: 10000001 }, { estimated: false }, { tariffCode: null }, { periodMax: 366 }, { quoteId: 'malformed' }, { point: points[0] },
+        { packagingCode: mediumBox.packagingCode }, { packagingAmount: 7500 }, { ...mediumBox, packagingCode: 'CARTON_BOX_UNKNOWN' },
+        { ...mediumBox, packagingCode: null }, { ...mediumBox, packagingAmount: null }, { ...mediumBox, packagingAmount: '7500' },
+        { ...mediumBox, packagingAmount: -1 }, { ...mediumBox, packagingAmount: 1.5 }, { ...mediumBox, packagingAmount: 49001 },
+      ]) {
+        prepaid.shippingOverride = invalid; await retry.click(); await status.filter({ hasText: 'Не удалось подтвердить расчёт доставки' }).waitFor(); await unavailable('Rejected CDEK quote', 'error');
+      }
+      equal(prepaid.finalRequests.length, finalCount, 'Rejected tariffs never reach the final calculation');
+      prepaid.shippingOverride = { amount: 0, packagingCode: 'CARTON_BOX_S_2_KILOS', packagingAmount: 0 }; await retry.click(); await calculated();
+      equal(await deliveryAmount.textContent(), money(0), 'Only an explicitly confirmed zero tariff is shown as free delivery');
+      equal(await total.textContent(), money(prepaid.price), 'A confirmed zero tariff adds no fee to the subtotal');
+      check((await note.textContent()).includes(`упаковка — ${money(0)}`), 'Zero packaging is distinct from a missing cost');
+      prepaid.shippingOverride = null;
+      prepaid.finalFailure = true; await selectPoint('MSK2'); await status.filter({ hasText: 'Не удалось подтвердить стоимость заказа' }).waitFor(); await unavailable('Final quote request failed', 'error'); prepaid.finalFailure = false;
+      for (const invalid of [{ totalAmount: 1 }, { deliveryPending: true }, { shippingQuoteId: 'stale-quote' }, { deliveryAmount: 0, totalAmount: prepaid.price }, { deliveryAmount: null, totalAmount: null }]) {
+        prepaid.finalOverride = invalid; await retry.click(); await status.filter({ hasText: 'Не удалось подтвердить стоимость заказа' }).waitFor(); await unavailable('Incoherent authoritative total', 'error');
+      }
+      prepaid.finalOverride = null;
+      prepaid.shippingOverride = { packagingCode: 'CARTON_BOX_XL_18_KILOS', packagingAmount: 49000 };
+      prepaid.expiresIn = .3; prepaid.delayByPoint.MSK2 = 450;
+      await retry.click(); await status.filter({ hasText: 'Расчёт устарел' }).waitFor(); await unavailable('CDEK quote expires during final calculation', 'error');
+      prepaid.expiresIn = .7; prepaid.delayByPoint.MSK2 = 0;
+      await retry.click(); await calculated();
+      prepaid.expiresIn = 1200;
+      const beforeRenewal = [prepaid.shippingRequests.length, prepaid.finalRequests.length];
+      prepaid.shippingOverride = { amount: 51700, ...mediumBox };
+      await whileShippingPending(prepaidPage, async request => {
+        equal(request, { items: cart, pointCode: 'MSK2' }, 'A displayed quote automatically renews for the retained point');
+        await unavailable('Displayed quote expires', 'loading');
+      });
+      await calculated();
+      equal([prepaid.shippingRequests.length, prepaid.finalRequests.length], beforeRenewal.map(value => value + 1), 'Expiry automatically renews shipping and the final total exactly once');
+      equal(await total.textContent(), money(prepaid.price + 51700), 'Automatic renewal uses the updated tariff in the total');
+      prepaid.delayByPoint.MSK2 = 400;
+      const staleFinal = finalRequest();
+      await selectPoint('MSK2'); await staleFinal; prepaid.shippingOverride = null; await selectPoint('MSK1'); await calculated(); await delay(450);
+      equal(await total.textContent(), money(prepaid.price + 36000), 'A late final quote cannot replace the latest PVZ amount');
+      check(!(await note.textContent()).includes('упаковка'), 'The stale final quote cannot reinstate packaging for a different point');
+      equal(await prepaidPage.locator('#shipping-point').inputValue(), 'MSK1', 'A late final quote cannot restore its old PVZ');
+      prepaid.delayByPoint.MSK1 = 300;
+      const cartFinal = finalRequest();
+      await selectPoint('MSK1'); await cartFinal;
+      const updatedCart = [{ ...cart[0], qty: 2 }];
+      const beforeStorageRefresh = [prepaid.shippingRequests.length, prepaid.finalRequests.length];
+      prepaid.price += 10000;
+      prepaid.shippingOverride = { packagingCode: 'CARTON_BOX_L_12_KILOS', packagingAmount: 8500 };
+      await whileShippingPending(prepaidPage, async request => {
+        equal(request, { items: updatedCart, pointCode: 'MSK1' }, 'A storage event automatically requotes the new cart at the same pickup point');
+        await unavailable('Cart changes during final calculation', 'loading');
+        await delay(350); await unavailable('Stale final quote after a cart change', 'loading');
+      }, () => prepaidPage.evaluate(items => {
+        localStorage.setItem('maharaCart', JSON.stringify(items));
+        window.dispatchEvent(new StorageEvent('storage', { key: 'maharaCart', newValue: JSON.stringify(items) }));
+      }, updatedCart));
+      prepaid.delayByPoint.MSK1 = 0;
+      await calculated();
+      equal([prepaid.shippingRequests.length, prepaid.finalRequests.length], beforeStorageRefresh.map(value => value + 1), 'The cart change triggers a single quote and a single refreshed total');
+      equal(prepaid.shippingRequests.at(-1).items, updatedCart, 'Renewed CDEK quote is bound to the updated cart');
+      equal(await prepaidPage.locator('[data-subtotal]').textContent(), money(prepaid.price * 2), 'Authoritative final quote refreshes changed product prices');
+      equal(await total.textContent(), money(prepaid.price * 2 + 36000), 'Updated cart and current prices produce one complete payable total');
+      await prepaidPage.locator('#delivery-city').fill('Москва изменилась'); await unavailable('Editing the selected city');
+      await fill(prepaidPage); await calculated();
+      const cartAtSubmit = [{ ...updatedCart[0], size: 'L' }];
+      await prepaidPage.evaluate(items => localStorage.setItem('maharaCart', JSON.stringify(items)), cartAtSubmit);
+      prepaid.shippingOverride = { ...prepaid.shippingOverride, amount: 38900 };
+      const beforeSubmitRefresh = [prepaid.shippingRequests.length, prepaid.finalRequests.length];
+      await whileShippingPending(prepaidPage, async request => {
+        equal(request, { items: cartAtSubmit, pointCode: 'MSK1' }, 'A cart edit discovered on submit automatically refreshes the prepaid tariff');
+        await unavailable('New tariff pending after a cart edit on submit', 'loading');
+      }, () => pay.click());
+      await prepaidPage.locator('[data-error]').filter({ hasText: 'Корзина изменилась' }).waitFor(); await calculated();
+      equal([prepaid.shippingRequests.length, prepaid.finalRequests.length], beforeSubmitRefresh.map(value => value + 1), 'Submit detects a missed storage event without duplicate quote requests');
+      const confirmedTotal = prepaid.price * 2 + 38900;
+      equal(await total.textContent(), money(confirmedTotal), 'The buyer sees the new prepaid total before confirming again');
+      equal(prepaid.created.length, 0, 'Recalculations and errors alone never initiate payment');
+      const previousQuote = prepaid.finalRequests.at(-1).shippingQuoteId;
+      let rejectedOrder;
+      await prepaidPage.route('**/api/checkout/orders', route => {
+        rejectedOrder = route.request().postDataJSON();
+        prepaid.shippingOverride = { amount: 42550, packagingCode: 'CARTON_BOX_L_12_KILOS', packagingAmount: 9250 };
+        return route.fulfill({ status: 409, json: { error: 'Расчёт доставки устарел.', orderNotCreated: true } });
+      }, { times: 1 });
+      await pay.click(); await prepaidPage.locator('[data-error]').filter({ hasText: 'Расчёт доставки устарел.' }).waitFor(); await calculated();
+      equal(rejectedOrder.expectedTotalAmount, confirmedTotal, 'First attempt confirms the total shown before tariff expiry');
+      equal(rejectedOrder.items, cartAtSubmit, 'The first submitted order uses the newly confirmed cart');
+      equal(rejectedOrder.delivery.quoteId, previousQuote, 'First attempt references the original quote');
+      equal(prepaid.created.length, 0, 'A rejected order does not automatically resubmit at a different price');
+      equal(await prepaidPage.evaluate(() => sessionStorage.getItem('maharaCheckoutAttempt')), null, 'A proven rejection releases the expired checkout attempt');
+      const revisedTotal = prepaid.price * 2 + 42550;
+      equal(await deliveryAmount.textContent(), money(42550), 'The refreshed delivery price retains kopecks');
+      check((await note.textContent()).includes(`упаковка — ${money(9250)}`), 'The new packaging amount is included and retains kopecks');
+      equal(await total.textContent(), money(revisedTotal), 'The refreshed amount replaces the old tariff instead of adding it twice');
+      check((await pay.textContent()).includes(money(revisedTotal)), 'The new payment amount is visible before a second confirmation');
+      await pay.click(); await prepaidPage.locator('[data-error]').filter({ hasText: 'Ответ задерживается' }).waitFor();
+      check(prepaid.created[0].requestId !== rejectedOrder.requestId && prepaid.created[0].delivery.quoteId !== previousQuote, 'Confirming a new tariff uses a fresh request and shipping quote');
+      equal(prepaid.created[0].expectedTotalAmount, revisedTotal, 'Create sends the authoritative goods-plus-delivery amount');
+      equal(prepaid.created[0].delivery, { city: point.city, point: point.code, address: point.address, quoteId: prepaid.finalRequests.at(-1).shippingQuoteId }, 'Only the verified PVZ and reference are submitted, without a client-selected shipping price');
+      const quoteCount = prepaid.shippingRequests.length;
+      prepaid.price += 20000; await prepaidPage.reload(); await prepaidPage.locator('[data-order]').waitFor({ state: 'visible' });
+      equal(prepaid.created[1], prepaid.created[0], 'Uncertain prepaid checkout replays the exact original payload');
+      equal(prepaid.shippingRequests.length, quoteCount, 'Restoring an existing prepaid order does not recalculate shipping');
+      equal(await prepaidPage.locator('[data-order-amount]').textContent(), money(revisedTotal), 'Existing order displays its persisted total after catalogue prices change');
+      const breakdown = prepaidPage.locator('[data-order-breakdown]');
+      const savedBreakdown = `Товары — ${money(revisedTotal - 42550)}. Доставка СДЭК — ${money(42550)}.`;
+      check(await breakdown.isVisible(), 'The pending order shows its prepaid delivery breakdown');
+      equal(await breakdown.textContent(), savedBreakdown, 'The breakdown uses the saved goods and delivery amounts after a catalogue change');
+      prepaid.savedOrder.status = 'paid';
+      await prepaidPage.locator('[data-check-status]').click(); await prepaidPage.locator('[data-order-title]').filter({ hasText: 'Оплата получена' }).waitFor();
+      check(await breakdown.isVisible(), 'The prepaid breakdown remains visible after payment');
+      equal(await breakdown.textContent(), savedBreakdown, 'Confirming payment keeps the original delivery and goods amounts');
+      check(await prepaidPage.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'Prepaid order amounts including kopecks fit a 320px viewport');
+      await prepaidPage.locator('[data-order]').screenshot({ path: path.join(previewDirectory, 'prepaid-paid-320.png'), animations: 'disabled' });
+      equal(prepaidErrors, [], 'Prepaid calculations, invalidation and recovery produce no browser errors');
+    } finally { await prepaidContext.close(); }
+    const fixedContext = await browser.newContext();
+    const fixedOrders = []; let fixedShippingCalls = 0;
+    try {
+      await fixedContext.route('**/api/**', async route => {
+        const request = route.request(); const pathname = new URL(request.url()).pathname;
+        if (pathname.startsWith('/api/shipping/')) fixedShippingCalls += 1;
+        let body;
+        if (pathname === '/api/checkout/config') body = { enabled: true, currency: 'RUB', delivery: { mode: 'fixed', label: 'Доставка', amount: 50000 }, legal: fixture.legal };
+        else if (pathname === '/api/checkout/quote') { const goods = quote(request.postDataJSON().items); body = { ...goods, deliveryAmount: 50000, totalAmount: goods.subtotalAmount + 50000 }; }
+        else if (pathname === '/api/checkout/orders' && request.method() === 'POST') { const payload = request.postDataJSON(); fixedOrders.push(payload); body = { ...order(), order: { ...order().order, totalAmount: payload.expectedTotalAmount }, accessToken: token }; }
+        else return routeApi(route);
+        return route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+      });
+      await fixedContext.addInitScript(items => localStorage.setItem('maharaCart', JSON.stringify(items)), cart);
+      const fixedPage = await fixedContext.newPage(); await fixedPage.goto(`${origin}/checkout.html`); await ready(fixedPage);
+      check(await fixedPage.locator('[data-shipping-picker]').isHidden(), 'Fixed delivery keeps its existing manual address flow');
+      await fixedPage.locator('#customer-first-name').fill('Иван'); await fixedPage.locator('#customer-last-name').fill('Тестов');
+      await fixedPage.locator('#customer-phone').fill('+79991234567'); await fixedPage.locator('#customer-email').fill('customer@example.ru');
+      await fixedPage.locator('#delivery-city').fill('Москва'); await fixedPage.locator('#delivery-point').fill('MSK1'); await fixedPage.locator('#delivery-address').fill('Тестовая улица, 1');
+      await fixedPage.locator('#accepted-terms').check(); check(await fixedPage.locator('[data-submit]').isEnabled(), 'Fixed delivery can still pay without a CDEK quote');
+      await fixedPage.locator('[data-submit]').click(); await fixedPage.locator('[data-order]').waitFor({ state: 'visible' });
+      check(await fixedPage.locator('[data-order-breakdown]').isHidden(), 'Fixed-price orders have no prepaid CDEK breakdown');
+      equal(fixedOrders[0].expectedTotalAmount, fixture.unitAmount + 50000, 'Fixed delivery retains its existing goods-plus-fixed-fee amount');
+      equal(fixedOrders[0].delivery, { city: 'Москва', point: 'MSK1', address: 'Тестовая улица, 1' }, 'Fixed delivery sends no new CDEK quote identifier');
+      equal(fixedShippingCalls, 0, 'Fixed delivery never calls CDEK endpoints');
+    } finally { await fixedContext.close(); }
     equal(errors, [], 'No browser runtime errors');
-    console.log(`PASS: ${checks} checkout browser checks (guest form, server quote, conflicts, idempotency, token privacy, bank links, paid-only settlement, recovery, mobile layout)`);
+    console.log(`PASS: ${checks} checkout browser checks (guest form, fixed and CDEK delivery, prepaid totals, conflicts, idempotency, token privacy, bank links, paid-only settlement, recovery, mobile layout)`);
     console.log('Screenshots: .local/checkout-preview/desktop.png, mobile-390.png, mobile-320.png');
     await context.close();
   } finally {

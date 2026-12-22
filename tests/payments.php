@@ -25,10 +25,10 @@ $GLOBALS['mahara_app_test_config'] = ['origin' => 'https://mahara.example.test']
 require_once dirname(__DIR__) . '/server/app.php';
 require_once dirname(__DIR__) . '/server/payments.php';
 // Payment tests exercise the shipping hook without invoking CDEK's network.
-function mahara_shipping_public_config(): array { return ['enabled' => true]; }
+function mahara_shipping_public_config(): array { return ['enabled' => true, 'estimateEnabled' => $GLOBALS['mahara_shipping_fixture_estimate'] ?? true]; }
 function mahara_shipping_validate(array $delivery, array $items): array {
-    if (!empty($GLOBALS['mahara_shipping_fixture_expired']) || ($delivery['quoteId'] ?? '') !== 'fixture-shipping-quote') throw new MaharaHttpError(409, 'Расчёт доставки устарел.');
-    return ['city' => 'Москва', 'point' => 'MSK-1', 'address' => 'Пункт выдачи', 'quoteId' => 'fixture-shipping-quote', 'shippingAmount' => 50000, 'tariffCode' => 136, 'estimated' => true];
+    if (!empty($GLOBALS['mahara_shipping_fixture_expired']) || !in_array($delivery['quoteId'] ?? '', ['fixture-shipping-quote', str_repeat('a', 48)], true)) throw new MaharaHttpError(409, 'Расчёт доставки устарел.');
+    return ['city' => 'Москва', 'point' => 'MSK-1', 'address' => 'Пункт выдачи', 'quoteId' => $delivery['quoteId'], 'shippingAmount' => $GLOBALS['mahara_shipping_fixture_amount'] ?? 50000, 'tariffCode' => 136, 'estimated' => $GLOBALS['mahara_shipping_fixture_estimate'] ?? true];
 }
 $checks = 0;
 function payment_verify(bool $condition, string $message): void {
@@ -161,11 +161,16 @@ $legacyRequest = ['requestId' => payment_uuid(), 'items' => [['id' => $id, 'size
     'delivery' => ['city' => 'Москва', 'point' => 'MSK-1', 'address' => 'Пункт выдачи', 'quoteId' => 'fixture-shipping-quote'], 'acceptedTerms' => true, 'expectedTotalAmount' => 190000];
 $legacyPayload = json_encode([$legacyRequest['items'], $legacyCustomer, $legacyRequest['delivery'], 190000], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 $legacyCustomerJson = json_encode($legacyCustomer, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR);
-mahara_query('INSERT INTO checkout_orders(id,number,request_id,request_payload,access_token,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,terminal_key,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [$legacyId, 'LEGACY-ORDER', $legacyRequest['requestId'], $legacyPayload, 'fixture-access', '[]', $legacyCustomerJson, '{}', 190000, 0, 'failed', 'TEST-TERMINAL', 1, 1, 1]);
+mahara_query('INSERT INTO checkout_orders(id,number,request_id,request_payload,access_token,items_json,customer_json,delivery_json,total_amount,delivery_amount,status,terminal_key,expires_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', [$legacyId, 'LEGACY-ORDER', $legacyRequest['requestId'], $legacyPayload, 'fixture-access', '[]', $legacyCustomerJson, json_encode($legacyRequest['delivery'], JSON_THROW_ON_ERROR), 190000, 0, 'failed', 'TEST-TERMINAL', 1, 1, 1]);
 mahara_payments_schema();
 $legacy = mahara_payments_view(mahara_payments_row($legacyId), true)['order'];
 payment_verify($legacy['number'] === 'LEGACY-ORDER' && $legacy['acceptance'] === ['acceptedAt' => null, 'termsUrl' => '', 'privacyUrl' => '', 'legalVersion' => ''], 'Schema upgrade preserves old order and honestly leaves historic acceptance unknown.');
 payment_verify($legacy['customer'] === $legacyCustomer && mahara_payments_row($legacyId)['customer_json'] === $legacyCustomerJson, 'Legacy combined-name customers remain readable without splitting or rewriting their stored data.');
+payment_verify($legacy['deliveryMode'] === 'cdek_receiver' && $legacy['deliveryAmount'] === 0, 'A historical CDEK order without a mode still has receiver-paid delivery.');
+$oldFixed = mahara_payments_row($legacyId);
+$oldFixed['delivery_json'] = json_encode(['city' => 'Москва', 'point' => 'ПВЗ', 'address' => 'Пункт выдачи'], JSON_THROW_ON_ERROR);
+$oldFixed['delivery_amount'] = 30000;
+payment_verify(mahara_payments_view($oldFixed)['order']['deliveryMode'] === 'fixed', 'A historical fixed fee is not mistaken for prepaid CDEK.');
 $legacyEnabled = $GLOBALS['mahara_payments_test_config']['enabled']; $GLOBALS['mahara_payments_test_config']['enabled'] = true;
 mahara_query("UPDATE checkout_orders SET status='payment_pending',last_checked=? WHERE id=?", [time(), $legacyId]);
 $beforeLegacyCalls = count($calls); $legacyRowBefore = mahara_payments_row($legacyId);
@@ -256,6 +261,43 @@ payment_error(409, static fn() => mahara_payments_create($request), 'Catalogue p
 mahara_query('UPDATE content SET document=?,revision=revision+1 WHERE id=1', [json_encode($document, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR)]);
 payment_verify($calls === [], 'Invalid price makes no bank request.');
 
+// Prepaid delivery requires a trusted local quote before a payable total exists.
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_prepaid';
+$GLOBALS['mahara_payments_test_config']['delivery_label'] = 'Доставка оплачивается при получении';
+$prepaidConfig = mahara_payments_public_config()['delivery'];
+payment_verify($prepaidConfig['mode'] === 'cdek_prepaid' && $prepaidConfig['amount'] === null && !str_contains($prepaidConfig['label'], 'при получении'), 'Prepaid settings cannot advertise an old receiver-paid label or a zero price before calculation.');
+unset($GLOBALS['mahara_payments_test_config']['delivery_label']);
+$pendingDelivery = mahara_payments_quote($request['items']);
+payment_verify($pendingDelivery['subtotalAmount'] === 380000 && $pendingDelivery['deliveryAmount'] === null && $pendingDelivery['totalAmount'] === null && $pendingDelivery['deliveryPending'] === true && $pendingDelivery['shippingQuoteId'] === null, 'Prepaid checkout never presents the goods subtotal as a final payable amount before delivery is selected.');
+$prepaidQuote = mahara_payments_quote($request['items'], str_repeat('a', 48));
+payment_verify($prepaidQuote['deliveryAmount'] === 50000 && $prepaidQuote['totalAmount'] === 430000 && $prepaidQuote['deliveryPending'] === false && $prepaidQuote['shippingQuoteId'] === str_repeat('a', 48), 'An authoritative prepaid quote includes the validated delivery amount exactly once and echoes its identity.');
+$GLOBALS['mahara_shipping_fixture_amount'] = 0;
+payment_verify(mahara_payments_quote($request['items'], str_repeat('a', 48))['totalAmount'] === 380000, 'A verified zero-cost delivery is a complete prepaid quote.');
+foreach ([-1, 10000001, '50000'] as $invalidAmount) {
+    $GLOBALS['mahara_shipping_fixture_amount'] = $invalidAmount;
+    payment_error(409, static fn() => mahara_payments_quote($request['items'], str_repeat('a', 48)), 'A malformed shipping charge cannot reach the order total.');
+}
+unset($GLOBALS['mahara_shipping_fixture_amount']);
+foreach (['', 'unknown', str_repeat('z', 48)] as $badQuoteId) payment_error(400, static fn() => mahara_payments_quote($request['items'], $badQuoteId), 'Malformed delivery quote identities cannot produce a payable total.');
+$prepaidRequest = $request; $prepaidRequest['delivery']['quoteId'] = $prepaidQuote['shippingQuoteId']; $prepaidRequest['expectedTotalAmount'] = $prepaidQuote['totalAmount'];
+$forged = $prepaidRequest; $forged['delivery']['shippingAmount'] = 1;
+payment_create_error(400, $forged, false, 'A browser cannot provide its own prepaid price.');
+$forged = $prepaidRequest; unset($forged['delivery']['quoteId']);
+payment_create_error(400, $forged, false, 'An order claiming the correct total still needs a delivery quote.');
+$forged = $prepaidRequest; $forged['delivery']['quoteId'] = str_repeat('b', 48);
+payment_create_error(409, $forged, true, 'An unknown quote ID is rejected even if the total is correct.');
+$GLOBALS['mahara_shipping_fixture_expired'] = true;
+payment_error(409, static fn() => mahara_payments_quote($request['items'], str_repeat('a', 48)), 'An expired persisted delivery quote invalidates the combined quote.');
+payment_create_error(409, $prepaidRequest, true, 'An expired prepaid quote allows a fresh checkout after recalculation.');
+unset($GLOBALS['mahara_shipping_fixture_expired']);
+$GLOBALS['mahara_shipping_fixture_estimate'] = false;
+payment_verify(!mahara_payments_public_config()['enabled'], 'Prepaid checkout cannot activate with point selection only and no price calculation.');
+payment_error(409, static fn() => mahara_payments_quote($request['items'], str_repeat('a', 48)), 'A point-only snapshot cannot finalize a prepaid total.');
+unset($GLOBALS['mahara_shipping_fixture_estimate']);
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_receiver';
+payment_error(409, static fn() => mahara_payments_quote($request['items'], str_repeat('a', 48)), 'A quote request from a stale prepaid client cannot silently revert to receiver-paid delivery.');
+payment_verify($calls === [] && (int)mahara_query('SELECT COUNT(*) FROM checkout_orders')->fetchColumn() === 0 && mahara_payments_reserved($id, 'S') === 0, 'Rejected prepaid orders leave no bank requests, orders or reservations.');
+
 // Two independent PHP processes contend for the same SQLite stock. They must
 // never both accept seven units when only twelve exist.
 $racers = [];
@@ -299,6 +341,14 @@ $notCreated = true; $again = mahara_payments_create($request, $notCreated);
 unset($GLOBALS['mahara_shipping_fixture_expired']);
 payment_verify($again['order']['id'] === $orderId && $again['accessToken'] === $created['accessToken'] && count(array_filter($calls, static fn(string $method): bool => $method === 'Init')) === 1, 'Retry reuses order and payment instead of Init.');
 payment_verify($notCreated === false && mahara_payments_reserved($id, 'S') === 2, 'An accepted request recovers after shipping expiry without another reservation or a rejection marker.');
+$deliveryBefore = mahara_payments_row($orderId)['delivery_json']; $beforeModeCalls = count(array_filter($calls, static fn(string $method): bool => $method === 'Init'));
+foreach (['cdek_prepaid', 'fixed'] as $newMode) {
+    $GLOBALS['mahara_payments_test_config']['delivery_mode'] = $newMode;
+    $modeRetry = mahara_payments_create($request);
+    payment_verify($modeRetry['order']['id'] === $orderId && $modeRetry['order']['deliveryMode'] === 'cdek_receiver' && $modeRetry['order']['deliveryAmount'] === 0 && $modeRetry['order']['totalAmount'] === 380000, 'Pending receiver order retries retain their original delivery contract after a mode switch.');
+}
+$GLOBALS['mahara_payments_test_config']['delivery_mode'] = 'cdek_receiver';
+payment_verify(mahara_payments_row($orderId)['delivery_json'] === $deliveryBefore && count(array_filter($calls, static fn(string $method): bool => $method === 'Init')) === $beforeModeCalls && mahara_payments_reserved($id, 'S') === 2, 'Mode changes cannot rewrite accepted delivery snapshots, issue another Init or reserve twice.');
 $tampered = $request; $tampered['customer']['firstName'] = 'Другой';
 payment_create_error(409, $tampered, false, 'An existing-order identity conflict must not authorize a new request.');
 $tampered = $request; $tampered['customer']['contactValue'] = '@other_contact';

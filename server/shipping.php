@@ -2,11 +2,12 @@
 declare(strict_types=1);
 
 // CDEK API v2: https://apidoc.cdek.ru/ and the official cdek-it/widget service.
-// Estimates are separate from the goods payment. This module does not register
+// Quotes can be receiver-paid estimates or prepaid delivery. This module does not register
 // shipments or promise that a contract permits collection from the recipient.
 
 function mahara_shipping_config(): array {
-    $config = array_merge(['enabled' => false, 'estimate_enabled' => true, 'origin_city_code' => 0, 'tariff_codes' => [], 'packages_by_category' => []], mahara_config()['shipping'] ?? []);
+    $config = array_merge(['enabled' => false, 'estimate_enabled' => true, 'origin_city_code' => 0, 'tariff_codes' => [], 'packages_by_category' => [],
+        'packing_mode' => 'per_item', 'packing_units_by_category' => [], 'single_box_rules' => []], mahara_config()['shipping'] ?? []);
     if (defined('MAHARA_LIBRARY_ONLY') && isset($GLOBALS['mahara_shipping_test_config'])) $config = array_merge($config, $GLOBALS['mahara_shipping_test_config']);
     return $config;
 }
@@ -37,6 +38,7 @@ function mahara_shipping_package(mixed $value): ?array {
 function mahara_shipping_public_config(): array {
     $config = mahara_shipping_config(); $secrets = mahara_shipping_secrets();
     $estimate = $config['estimate_enabled'] === true;
+    $mode = function_exists('mahara_payments_config') && mahara_payments_config()['delivery_mode'] === 'cdek_prepaid' ? 'cdek_prepaid' : 'cdek_receiver';
     $valid = $config['enabled'] === true && is_bool($config['estimate_enabled'])
         && $secrets['account'] !== '' && strlen($secrets['account']) <= 200 && $secrets['password'] !== '' && strlen($secrets['password']) <= 500;
     if ($estimate) {
@@ -45,13 +47,16 @@ function mahara_shipping_public_config(): array {
         foreach (is_array($config['tariff_codes']) ? $config['tariff_codes'] : [] as $code) if (!is_int($code) || $code < 1 || $code > 999999) $valid = false;
         foreach (['hoodie', 'tee'] as $category) if (!mahara_shipping_package($config['packages_by_category'][$category] ?? null)) $valid = false;
     }
-    return ['enabled' => $valid, 'mode' => 'cdek_receiver', 'estimateEnabled' => $estimate,
+    if ($mode === 'cdek_prepaid' && (!$estimate || $config['packing_mode'] !== 'single_box')) $valid = false;
+    if ($estimate && $config['packing_mode'] !== 'per_item' && !mahara_shipping_packing_ready($config)) $valid = false;
+    return ['enabled' => $valid, 'mode' => $mode, 'estimateEnabled' => $estimate,
         'message' => $valid ? '' : ($estimate ? 'Выбор пункта выдачи и расчёт СДЭК пока не подключены.' : 'Выбор пунктов выдачи СДЭК пока не подключён.')];
 }
 
-function mahara_shipping_require_enabled(): void {
+function mahara_shipping_require_enabled(): array {
     $public = mahara_shipping_public_config();
     if (!$public['enabled']) throw new MaharaHttpError(503, $public['message']);
+    return $public;
 }
 
 function mahara_shipping_schema(): void {
@@ -75,7 +80,7 @@ function mahara_shipping_cache_set(string $key, mixed $value, int $ttl): void {
 }
 
 function mahara_shipping_request(string $method, string $path, array $data = [], ?string $token = null): array {
-    if (!in_array($path, ['oauth/token', 'location/cities', 'deliverypoints', 'calculator/tarifflist'], true) || !in_array($method, ['GET', 'POST'], true)) throw new RuntimeException('Unsupported delivery operation.');
+    if (!in_array($path, ['oauth/token', 'location/cities', 'deliverypoints', 'calculator/tarifflist', 'calculator/tariff'], true) || !in_array($method, ['GET', 'POST'], true)) throw new RuntimeException('Unsupported delivery operation.');
     if (defined('MAHARA_LIBRARY_ONLY') && isset($GLOBALS['mahara_shipping_test_transport'])) {
         $result = ($GLOBALS['mahara_shipping_test_transport'])($method, $path, $data, $token);
     } else {
@@ -197,8 +202,87 @@ function mahara_shipping_verified_point(string $code): array {
     throw new MaharaHttpError(409, 'Пункт выдачи недоступен. Выберите другой пункт СДЭК.');
 }
 
-function mahara_shipping_packages(array $items): array {
+// CDEK API v2, additional packaging services. Match the paid service to
+// the dimensions sent to the calculator. Omit cdek_service for shop packaging.
+const MAHARA_CDEK_BOXES = [
+    'CARTON_BOX_S_2_KILOS' => [23, 19, 10],
+    'CARTON_BOX_M' => [33, 25, 15],
+    'CARTON_BOX_L_12_KILOS' => [31, 25, 38],
+    'CARTON_BOX_XL_18_KILOS' => [60, 35, 30],
+];
+
+function mahara_shipping_packing_ready(array $config): bool {
+    if (($config['packing_mode'] ?? null) !== 'single_box') return false;
+    $rules = $config['single_box_rules'] ?? null;
+    if (!is_array($rules) || !array_is_list($rules) || !$rules || count($rules) > 20) return false;
+    foreach ($rules as $rule) {
+        if (!is_array($rule) || !is_array($rule['box'] ?? null) || array_is_list($rule['box'])
+            || !is_int($rule['capacity_units'] ?? null) || $rule['capacity_units'] < 1 || $rule['capacity_units'] > 10000
+            || !is_int($rule['max_weight'] ?? null) || $rule['max_weight'] < 1 || $rule['max_weight'] > 100000
+            || !is_int($rule['tare_weight'] ?? null) || $rule['tare_weight'] < 0 || $rule['tare_weight'] >= $rule['max_weight']
+            || mahara_shipping_package(['weight' => 1] + $rule['box']) === null) return false;
+        if (array_key_exists('cdek_service', $rule)) {
+            $box = $rule['box'];
+            if (!is_string($rule['cdek_service']) || (MAHARA_CDEK_BOXES[$rule['cdek_service']] ?? null)
+                !== [$box['length'], $box['width'], $box['height']]) return false;
+        }
+        if (array_key_exists('max_by_category', $rule)) {
+            if (!is_array($rule['max_by_category'])) return false;
+            foreach ($rule['max_by_category'] as $category => $limit) {
+                if (!in_array($category, ['tee', 'hoodie'], true) || !is_int($limit) || $limit < 0 || $limit > 50) return false;
+            }
+        }
+    }
+    foreach (['tee', 'hoodie'] as $category) {
+        $units = $config['packing_units_by_category'][$category] ?? null;
+        $package = mahara_shipping_package($config['packages_by_category'][$category] ?? null);
+        if (!$package || !is_int($units) || $units < 1 || $units > 100) return false;
+        if (!mahara_shipping_fitting_box($rules, $units, $package['weight'], [$category => 1])) return false;
+    }
+    return true;
+}
+
+function mahara_shipping_fitting_box(array $rules, int $units, int $weight, array $counts): ?array {
+    $best = null;
+    foreach ($rules as $rule) {
+        $grossWeight = $weight + $rule['tare_weight'];
+        if ($units > $rule['capacity_units'] || $grossWeight > $rule['max_weight']) continue;
+        foreach ($rule['max_by_category'] ?? [] as $category => $limit) {
+            if (($counts[$category] ?? 0) > $limit) continue 2;
+        }
+        $box = $rule['box'];
+        $rank = [$box['length'] * $box['width'] * $box['height'], $grossWeight];
+        if ($best === null || $rank < $bestRank) {
+            $best = $rule;
+            $bestRank = $rank;
+        }
+    }
+    return $best;
+}
+
+function mahara_shipping_single_box(array $items, array $config, ?array &$rule = null): array {
+    if (!mahara_shipping_packing_ready($config)) throw new MaharaHttpError(503, 'Магазин ещё не настроил общую упаковку заказа.');
+    $units = 0; $weight = 0; $counts = [];
+    foreach ($items as $item) {
+        $product = mahara_inventory_product($item['id'], $item['size']);
+        $category = $product['category'];
+        $package = mahara_shipping_package($config['packages_by_category'][$category] ?? null);
+        $unit = $config['packing_units_by_category'][$category] ?? null;
+        if (!$package || !is_int($unit) || $unit < 1 || $unit > 100) throw new MaharaHttpError(503, 'Магазин ещё не указал параметры упаковки товара.');
+        $units += $unit * $item['qty']; $weight += $package['weight'] * $item['qty'];
+        $counts[$category] = ($counts[$category] ?? 0) + $item['qty'];
+    }
+    if ($units < 1 || $weight < 1) throw new MaharaHttpError(400, 'Корзина пуста.');
+    $rule = mahara_shipping_fitting_box($config['single_box_rules'], $units, $weight, $counts);
+    if (!$rule) throw new MaharaHttpError(409, 'Для такого количества вещей нужно уточнить размер общей коробки. Свяжитесь с магазином для расчёта доставки.');
+    return [mahara_shipping_package(['weight' => $weight + $rule['tare_weight']] + $rule['box'])];
+}
+
+function mahara_shipping_packages(array $items, ?array &$rule = null): array {
+    $rule = null;
     $config = mahara_shipping_config(); $packages = [];
+    if ($config['packing_mode'] === 'single_box') return mahara_shipping_single_box($items, $config, $rule);
+    if ($config['packing_mode'] !== 'per_item') throw new MaharaHttpError(503, 'Проверьте настройки упаковки заказа.');
     foreach ($items as $item) {
         $product = mahara_inventory_product($item['id'], $item['size']);
         $package = mahara_shipping_package($config['packages_by_category'][$product['category']] ?? null);
@@ -211,31 +295,75 @@ function mahara_shipping_packages(array $items): array {
 function mahara_shipping_settings_hash(array $packages): string {
     $config = mahara_shipping_config(); $secrets = mahara_shipping_secrets();
     $mode = function_exists('mahara_payments_config') ? mahara_payments_config()['delivery_mode'] : 'cdek_receiver';
-    return hash('sha256', json_encode([2, $mode, $config['estimate_enabled'], $config['origin_city_code'], $config['tariff_codes'],
-        $config['packages_by_category'], $packages, $secrets['account'], $secrets['password']], JSON_THROW_ON_ERROR));
+    // A previous prepaid quote may contain only the base price, before services and VAT.
+    return hash('sha256', json_encode([$mode === 'cdek_prepaid' ? 4 : 3, $mode, $config['estimate_enabled'], $config['origin_city_code'], $config['tariff_codes'],
+        $config['packages_by_category'], $config['packing_mode'], $config['packing_units_by_category'], $config['single_box_rules'],
+        $packages, $secrets['account'], $secrets['password']], JSON_THROW_ON_ERROR));
+}
+
+function mahara_shipping_kopecks(mixed $rubles): ?int {
+    if ((!is_int($rubles) && !is_float($rubles)) || !is_finite((float)$rubles) || $rubles < 0 || $rubles > 100000) return null;
+    return (int)round($rubles * 100);
+}
+
+function mahara_shipping_period_valid(mixed $min, mixed $max): bool {
+    return is_int($min) && is_int($max) && $min >= 0 && $max >= $min && $max <= 365;
+}
+
+// The list supplies eligible pickup tariffs and base prices. Only the detailed
+// calculator's total_sum includes services, discounts and any applicable VAT.
+function mahara_shipping_prepaid_price(array $route, int $tariff, string $point, ?string $boxCode): array {
+    $route['tariff_code'] = $tariff;
+    $route['delivery_point'] = $point;
+    if ($boxCode !== null) $route['services'] = [['code' => $boxCode, 'parameter' => '1']];
+    $reply = mahara_shipping_request('POST', 'calculator/tariff', $route, mahara_shipping_token());
+    $total = mahara_shipping_kopecks($reply['total_sum'] ?? null);
+    if ($total === null || ($reply['currency'] ?? null) !== 'RUB'
+        || !mahara_shipping_period_valid($reply['period_min'] ?? null, $reply['period_max'] ?? null)) {
+        throw new MaharaHttpError(502, 'СДЭК не подтвердил полную стоимость доставки. Повторите расчёт.');
+    }
+    $price = ['amount' => $total, 'tariffCode' => $tariff, 'periodMin' => $reply['period_min'], 'periodMax' => $reply['period_max']];
+    if ($boxCode === null) return $price;
+
+    $services = $reply['services'] ?? null;
+    $boxes = is_array($services) && array_is_list($services)
+        ? array_values(array_filter($services, static fn($s) => is_array($s) && is_string($s['code'] ?? null) && str_starts_with($s['code'], 'CARTON_BOX_')))
+        : [];
+    $boxPrice = mahara_shipping_kopecks($boxes[0]['total_sum'] ?? null);
+    if (count($boxes) !== 1 || $boxes[0]['code'] !== $boxCode || $boxPrice === null || $boxPrice > $total) {
+        throw new MaharaHttpError(502, 'СДЭК не подтвердил стоимость упаковки. Повторите расчёт доставки.');
+    }
+    // Informational component only. Never add it to total_sum again.
+    return $price + ['packagingCode' => $boxCode, 'packagingAmount' => $boxPrice];
 }
 
 function mahara_shipping_quote(mixed $input): array {
-    mahara_shipping_require_enabled(); mahara_object($input, ['items', 'pointCode'], 'Доставка');
+    $public = mahara_shipping_require_enabled();
+    mahara_object($input, ['items', 'pointCode'], 'Доставка');
     $items = mahara_payments_items($input['items']); $pointCode = mahara_shipping_point_code($input['pointCode']);
     $config = mahara_shipping_config(); $estimate = $config['estimate_enabled'] === true;
-    $packages = $estimate ? mahara_shipping_packages($items) : [];
+    $packages = $estimate ? mahara_shipping_packages($items, $rule) : [];
     if (!$estimate) foreach ($items as $item) mahara_inventory_product($item['id'], $item['size']);
     $point = mahara_shipping_verified_point($pointCode);
     $selection = ['amount' => null, 'tariffCode' => null, 'periodMin' => null, 'periodMax' => null];
     if ($estimate) {
-        $reply = mahara_shipping_request('POST', 'calculator/tarifflist', ['type' => 1, 'currency' => 1, 'lang' => 'rus', 'from_location' => ['code' => $config['origin_city_code']], 'to_location' => ['code' => $point['cityCode']], 'packages' => $packages], mahara_shipping_token());
+        $route = ['type' => 1, 'currency' => 1, 'lang' => 'rus', 'from_location' => ['code' => $config['origin_city_code']],
+            'to_location' => ['code' => $point['cityCode']], 'packages' => $packages];
+        $reply = mahara_shipping_request('POST', 'calculator/tarifflist', $route, mahara_shipping_token());
         if (!is_array($reply['tariff_codes'] ?? null) || !array_is_list($reply['tariff_codes'])) throw new MaharaHttpError(502, 'СДЭК не вернул стоимость доставки.');
         $options = [];
         foreach ($reply['tariff_codes'] as $tariff) {
             if (!is_array($tariff) || !in_array($tariff['tariff_code'] ?? null, $config['tariff_codes'], true) || !in_array($tariff['delivery_mode'] ?? null, [2, 4], true)
-                || (!is_int($tariff['delivery_sum'] ?? null) && !is_float($tariff['delivery_sum'] ?? null)) || !is_finite((float)$tariff['delivery_sum']) || $tariff['delivery_sum'] < 0 || $tariff['delivery_sum'] > 100000
-                || !is_int($tariff['period_min'] ?? null) || !is_int($tariff['period_max'] ?? null) || $tariff['period_min'] < 0 || $tariff['period_max'] < $tariff['period_min'] || $tariff['period_max'] > 365) continue;
-            $options[] = ['amount' => (int)round($tariff['delivery_sum'] * 100), 'tariffCode' => $tariff['tariff_code'], 'periodMin' => $tariff['period_min'], 'periodMax' => $tariff['period_max']];
+                || !mahara_shipping_period_valid($tariff['period_min'] ?? null, $tariff['period_max'] ?? null)) continue;
+            $basePrice = mahara_shipping_kopecks($tariff['delivery_sum'] ?? null);
+            if ($basePrice === null) continue;
+            $options[] = ['amount' => $basePrice, 'tariffCode' => $tariff['tariff_code'], 'periodMin' => $tariff['period_min'], 'periodMax' => $tariff['period_max']];
         }
         if (!$options) throw new MaharaHttpError(409, 'Для этого пункта нет доступного тарифа по договору магазина. Выберите другой пункт СДЭК.');
         usort($options, static fn(array $a, array $b): int => [$a['amount'], $a['tariffCode']] <=> [$b['amount'], $b['tariffCode']]);
-        $selection = $options[0];
+        $selection = $public['mode'] === 'cdek_prepaid'
+            ? mahara_shipping_prepaid_price($route, $options[0]['tariffCode'], $point['code'], $rule['cdek_service'] ?? null)
+            : $options[0];
     }
     $now = time(); $quote = $selection + ['quoteId' => bin2hex(random_bytes(24)), 'currency' => 'RUB', 'point' => $point, 'expiresAt' => gmdate('Y-m-d\TH:i:s\Z', $now + 900), 'estimated' => $estimate];
     mahara_shipping_schema();
@@ -247,20 +375,39 @@ function mahara_shipping_quote(mixed $input): array {
 
 // Pure local validation, safe to call while reserving an order under a DB lock.
 function mahara_shipping_validate(mixed $delivery, mixed $items): array {
-    mahara_shipping_require_enabled();
+    $public = mahara_shipping_require_enabled();
     if (!is_array($delivery) || array_is_list($delivery) || array_diff(array_keys($delivery), ['quoteId', 'city', 'point', 'address']) || !is_string($delivery['quoteId'] ?? null) || !preg_match('/^[a-f0-9]{48}$/D', $delivery['quoteId'])) mahara_fail('Выберите пункт выдачи СДЭК и подтвердите его.');
     $items = mahara_payments_items($items); mahara_shipping_schema();
     $estimate = mahara_shipping_config()['estimate_enabled'] === true;
-    $packages = $estimate ? mahara_shipping_packages($items) : [];
+    $packages = $estimate ? mahara_shipping_packages($items, $rule) : [];
     if (!$estimate) foreach ($items as $item) mahara_inventory_product($item['id'], $item['size']);
     $row = mahara_query('SELECT * FROM shipping_quotes WHERE id=? AND expires_at>?', [$delivery['quoteId'], time()])->fetch();
     if (!$row || !hash_equals($row['items_hash'], hash('sha256', json_encode($items, JSON_THROW_ON_ERROR))) || !hash_equals($row['settings_hash'], mahara_shipping_settings_hash($packages))) throw new MaharaHttpError(409, 'Подтверждение пункта устарело или корзина изменилась. Выберите пункт выдачи повторно.');
-    $quote = json_decode($row['quote_json'], true, 64, JSON_THROW_ON_ERROR);
-    if (($quote['estimated'] ?? null) !== $estimate) throw new MaharaHttpError(409, 'Подтверждение пункта устарело. Выберите пункт выдачи повторно.');
+    $quote = json_decode($row['quote_json'], true, 64);
+    if (($quote['estimated'] ?? null) !== $estimate || ($quote['quoteId'] ?? null) !== $delivery['quoteId']
+        || ($quote['currency'] ?? null) !== 'RUB' || ($quote['expiresAt'] ?? null) !== gmdate('Y-m-d\TH:i:s\Z', (int)$row['expires_at'])
+        || !is_string($quote['point']['code'] ?? null) || !is_string($quote['point']['city'] ?? null) || !is_string($quote['point']['address'] ?? null)) {
+        throw new MaharaHttpError(409, 'Подтверждение пункта устарело. Выберите пункт выдачи повторно.');
+    }
+    if ($estimate && (!is_int($quote['amount'] ?? null) || $quote['amount'] < 0 || $quote['amount'] > 10000000
+        || !is_int($quote['tariffCode'] ?? null) || !in_array($quote['tariffCode'], mahara_shipping_config()['tariff_codes'], true)
+        || !mahara_shipping_period_valid($quote['periodMin'] ?? null, $quote['periodMax'] ?? null))) throw new MaharaHttpError(409, 'Стоимость доставки не подтверждена. Рассчитайте её повторно.');
     if (!$estimate) foreach (['amount', 'tariffCode', 'periodMin', 'periodMax'] as $field) {
         if (!array_key_exists($field, $quote) || $quote[$field] !== null) throw new MaharaHttpError(409, 'Подтверждение пункта устарело. Выберите пункт выдачи повторно.');
     }
-    return ['city' => $quote['point']['city'], 'point' => $quote['point']['code'], 'address' => $quote['point']['address'], 'quoteId' => $quote['quoteId'], 'shippingAmount' => $quote['amount'], 'tariffCode' => $quote['tariffCode'], 'estimated' => $estimate];
+    $result = ['city' => $quote['point']['city'], 'point' => $quote['point']['code'], 'address' => $quote['point']['address'], 'quoteId' => $quote['quoteId'], 'shippingAmount' => $quote['amount'], 'tariffCode' => $quote['tariffCode'], 'estimated' => $estimate];
+    if ($estimate && mahara_shipping_config()['packing_mode'] === 'single_box') $result['package'] = $packages[0];
+    $boxCode = $public['mode'] === 'cdek_prepaid' ? ($rule['cdek_service'] ?? null) : null;
+    if ($boxCode !== null) {
+        if (($quote['packagingCode'] ?? null) !== $boxCode || !is_int($quote['packagingAmount'] ?? null)
+            || $quote['packagingAmount'] < 0 || $quote['packagingAmount'] > $quote['amount']) {
+            throw new MaharaHttpError(409, 'Стоимость упаковки не подтверждена. Повторите расчёт доставки.');
+        }
+        $result += ['packagingCode' => $boxCode, 'packagingAmount' => $quote['packagingAmount']];
+    } elseif (array_key_exists('packagingCode', $quote) || array_key_exists('packagingAmount', $quote)) {
+        throw new MaharaHttpError(409, 'Настройки упаковки изменились. Повторите расчёт доставки.');
+    }
+    return $result;
 }
 
 function mahara_shipping_api(string $path, string $method): void {

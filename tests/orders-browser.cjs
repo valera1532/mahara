@@ -83,7 +83,15 @@ async function run() {
       await Promise.all([page.waitForResponse(response => new URL(response.url()).pathname === '/api/admin/orders' && response.request().method() === 'GET'), action()]);
       await page.waitForFunction(() => !document.querySelector('[data-refresh]').disabled);
     };
+    const prepaid = { deliveryMode: 'cdek_prepaid', deliveryAmount: 36050, totalAmount: 1726050,
+      delivery: { ...fixture.orders[0].delivery, shippingAmount: 36050, tariffCode: 136, packagingCode: 'CARTON_BOX_M', packagingAmount: 10025, package: { length: 33, width: 25, height: 15, weight: 800 } } };
+    Object.assign(fixture.orders[0], prepaid);
     await listAction(() => page.locator('[data-search]').fill('customer@example.ru')); equal(await page.locator('[data-orders] details').count(), 1, 'Server search matches customer email');
+    const shipping = await card(page).locator('.orders-card__details').textContent();
+    check(shipping.includes('360,50') && shipping.includes('Плательщик в СДЭК — отправитель') && !shipping.includes('отдельно'), 'Paid CDEK charge is shown as included and sender billed');
+    check(shipping.includes('Тариф СДЭК: 136') && shipping.includes('33×25×15 см, 800 г'), 'The owner sees the tariff and one box used to quote shipping');
+    check(shipping.includes('В том числе коробка СДЭК M — 100,25') && !shipping.includes('CARTON_BOX'), 'Packaging is listed as an included cost with a readable size');
+    check((await card(page).locator('summary b').textContent()).replace(/\s/g, '').includes('17260,50'), 'Summary includes shipping exactly once');
     await listAction(() => page.locator('[data-search]').fill('+79990000001')); equal(await page.locator('[data-orders] details').count(), 1, 'Server search matches customer phone');
     check((await page.locator('[data-orders]').textContent()).includes('Мария'), 'A later search replaces the previous result');
     await listAction(() => page.locator('[data-search]').fill('неизвестный-заказ')); check(await page.locator('.orders-empty').isVisible(), 'Empty search displays a useful message');
@@ -112,6 +120,7 @@ async function run() {
 
     const refund = () => card(page).getByRole('button', { name: 'Вернуть всю оплату' });
     await refund().click(); await page.locator('[data-refund-dialog]').waitFor({ state: 'visible' });
+    check((await page.locator('[data-refund-description]').textContent()).replace(/\s/g, '').includes('17260,50'), 'Full refund confirmation includes prepaid delivery');
     equal(await page.evaluate(() => document.activeElement.hasAttribute('data-refund-cancel')), true, 'Refund dialog gives default focus to Cancel');
     await page.locator('[data-refund-cancel]').click(); await page.locator('[data-refund-dialog]').waitFor({ state: 'hidden' });
     equal(fixture.writes.filter(write => write.type === 'refund').length, 0, 'Cancel sends no refund request');
@@ -133,6 +142,7 @@ async function run() {
     equal(refunds[1].method, 'POST', 'Refunds require a POST request');
     equal(refunds[1].headers['x-csrf-token'], csrf, 'Refund includes the session CSRF token');
     check((await card(page).locator('.orders-badge').textContent()).includes('Возврат обрабатывается'), 'Bank-pending refund is not presented as completed');
+    check(!(await card(page).textContent()).includes('Покупатель оплатил доставку'), 'Refund review does not give paid-order shipping instructions');
     equal(await card(page).getByRole('button', { name: 'Вернуть всю оплату' }).count(), 0, 'A pending refund cannot be requested again from the order card');
     check((await card(page).locator('.orders-review').textContent()).includes('не создавайте второй возврат'), 'Uncertain state includes practical operator guidance');
     const cancelWritesBefore = fixture.writes.filter(write => write.type === 'refund').length;

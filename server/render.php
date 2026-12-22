@@ -348,11 +348,11 @@ function mhRenderHead(string $route, array $sections, array $products, ?array $p
   <meta name="twitter:image" content="{$eImage}" />
   <meta name="twitter:image:alt" content="{$eTitle}" />
   <link rel="icon" href="assets/icons/favicon.svg?v=20261019-1" type="image/svg+xml" />
-  <link rel="stylesheet" href="styles.css?v=20261020-1" />{$galleryStyles}
+  <link rel="stylesheet" href="styles.css?v=20261221-1" />{$galleryStyles}
   <script type="application/ld+json">{$json}</script>
   <script defer src="catalog-data.js?v=20261020-1"></script>{$galleryScripts}
   <script defer src="cms-data.js?v={$cmsVersion}"></script>
-  <script defer src="script.js?v=20261020-1"></script>
+  <script defer src="script.js?v=20261125-1"></script>
 </head>
 HTML;
 }
