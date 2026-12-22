@@ -67,12 +67,23 @@ jobs:
       - name: Wait for REG.RU and verify production
         if: steps.release.outputs.published == 'true'
         run: |
+          set -o pipefail
+          deployed() {
+            curl -fsS --max-time 8 "https://maharussia.ru/api/release?check=$GITHUB_RUN_ID-$1" |
+              jq -e '.commit == env.GITHUB_SHA and (.run|tostring) == env.GITHUB_RUN_ID and (.attempt|tostring) == env.GITHUB_RUN_ATTEMPT' >/dev/null
+          }
           for i in {1..36}; do
-            if curl -fsS --max-time 8 "https://maharussia.ru/api/release?check=$GITHUB_RUN_ID-$i" |
-              jq -e '.commit == env.GITHUB_SHA and (.run|tostring) == env.GITHUB_RUN_ID and (.attempt|tostring) == env.GITHUB_RUN_ATTEMPT' >/dev/null; then
-              for path in / /catalog.html /checkout.html /api/checkout/config /api/shipping/config; do
-                curl -fsS --max-time 12 "https://maharussia.ru$path" -o /dev/null
+            if deployed "$i"; then
+              # Give the server time to finish its own checks and any rollback.
+              sleep 20
+              for path in / /catalog.html /checkout.html; do
+                curl -fsS --max-time 12 "https://maharussia.ru$path" | grep -i '</html>' >/dev/null
               done
+              curl -fsS --max-time 12 https://maharussia.ru/api/checkout/config |
+                jq -e '.enabled and .delivery.mode == "cdek_prepaid"' >/dev/null
+              curl -fsS --max-time 12 https://maharussia.ru/api/shipping/config |
+                jq -e '.enabled and .estimateEnabled' >/dev/null
+              deployed final
               echo "Verified $GITHUB_SHA on maharussia.ru"
               exit 0
             fi
