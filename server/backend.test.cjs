@@ -29,7 +29,8 @@ test('PHP backend: authentication, content publication, upload and storage secur
   let server;
   let serverOutput = '';
   const start = async () => {
-    server = spawn(PHP, ['-S', `127.0.0.1:${port}`, '-t', ROOT, path.join(ROOT, 'server', 'router.php')], { cwd: ROOT, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    // Let the application's 8 MiB + 1 byte rejection fixture reach the router.
+    server = spawn(PHP, ['-d', 'post_max_size=16M', '-S', `127.0.0.1:${port}`, '-t', ROOT, path.join(ROOT, 'server', 'router.php')], { cwd: ROOT, env, stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     server.stderr.on('data', chunk => { serverOutput = (serverOutput + chunk).slice(-6000); });
     let spawnError;
     server.on('error', error => { spawnError = error; });
