@@ -65,7 +65,7 @@
     if (!Array.isArray(input) || input.length > 100) throw new CheckoutError('Проверьте содержимое корзины в каталоге.');
     const merged = new Map();
     for (const item of input) {
-      if (!item || typeof item.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(item.id) || !['XS', 'S', 'M', 'L', 'XL', 'XXL'].includes(item.size) || !Number.isInteger(item.qty) || item.qty < 1 || item.qty > 20) throw new CheckoutError('Проверьте товары, размеры и количество в корзине. Максимум — 20 штук одного размера.');
+      if (!item || typeof item.id !== 'string' || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(item.id) || !['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'].includes(item.size) || !Number.isInteger(item.qty) || item.qty < 1 || item.qty > 20) throw new CheckoutError('Проверьте товары, размеры и количество в корзине. Максимум — 20 штук одного размера.');
       const key = `${item.id}:${item.size}`;
       const qty = (merged.get(key)?.qty || 0) + item.qty;
       if (qty > 20) throw new CheckoutError('Максимум — 20 штук одного товара и размера.');

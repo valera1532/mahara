@@ -31,8 +31,8 @@
   <script defer src="catalog-data.js?v=20261020-1"></script>
   <script defer src="/assets/vendor/swiper/swiper-bundle.min.js?v=14.3.0"></script>
   <script defer src="/product-gallery.js?v=20261015-2"></script>
-  <script defer src="cms-data.js?v=20261025-1"></script>
-  <script defer src="script.js?v=20261020-1"></script>
+  <script defer src="cms-data.js?v=20261222-1"></script>
+  <script defer src="script.js?v=20261222-1"></script>
 </head>
 <body class="page-product">
   <a class="skip-link" href="#main-content">Перейти к содержимому</a>

@@ -13,7 +13,7 @@ const MAHARA_SECTION_FIELDS = [
 ];
 const MAHARA_PRODUCT_FIELDS = ['id', 'title', 'subtitle', 'category', 'color', 'price', 'image', 'altImage', 'label', 'sizes', 'description', 'url', 'width', 'height'];
 const MAHARA_PRODUCT_FACTS = ['composition', 'care', 'manufacturer', 'measurements'];
-const MAHARA_SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
+const MAHARA_SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'];
 
 final class MaharaHttpError extends RuntimeException {
     public function __construct(public readonly int $status, string $message) { parent::__construct($message); }
@@ -137,7 +137,7 @@ function mahara_validate_content(mixed $input, bool $revision = true): array {
         if (!in_array($product['category'], ['hoodie', 'tee'], true)) mahara_fail($label . ': неизвестная категория.');
         if (!in_array($product['color'], ['black', 'green', 'burgundy', 'slate', 'white'], true)) mahara_fail($label . ': неизвестный цвет.');
         if ($product['url'] !== 'product-' . $product['id'] . '.html') mahara_fail($label . ': адрес должен соответствовать коду товара.');
-        if (!is_array($product['sizes']) || !array_is_list($product['sizes']) || !count($product['sizes']) || count($product['sizes']) > 6) mahara_fail($label . ': выберите размеры.');
+        if (!is_array($product['sizes']) || !array_is_list($product['sizes']) || !count($product['sizes']) || count($product['sizes']) > count(MAHARA_SIZES)) mahara_fail($label . ': выберите размеры.');
         $sizes = [];
         foreach ($product['sizes'] as $size) {
             if (!is_string($size) || !in_array($size, MAHARA_SIZES, true) || in_array($size, $sizes, true)) mahara_fail($label . ': некорректные размеры.');

@@ -10,7 +10,7 @@
   <link rel="icon" href="/assets/icons/favicon.svg?v=20261019-1" type="image/svg+xml" />
   <link rel="stylesheet" href="/styles.css?v=20261221-1" />
   <link rel="stylesheet" href="/checkout.css?v=20261221-4" />
-  <script defer src="/checkout.js?v=20261221-4"></script>
+  <script defer src="/checkout.js?v=20261222-1"></script>
 </head>
 <body class="page-checkout">
   <a class="skip-link" href="#main-content">Перейти к оформлению</a>

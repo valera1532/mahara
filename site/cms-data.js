@@ -123,7 +123,7 @@
       product.image = product.images[0];
       product.altImage = product.images[1] || product.image;
       if (Array.isArray(source.sizes)) {
-        const sizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL'].filter(size => source.sizes.includes(size));
+        const sizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'].filter(size => source.sizes.includes(size));
         if (sizes.length) product.sizes = sizes;
       }
       return product;
