@@ -22,7 +22,7 @@
   const addProductButton = $('[data-cms-add-product]');
   const MAX_PRODUCT_PHOTOS = 10;
   const MAX_PHOTO_BYTES = 8 * 1024 * 1024;
-  const allowedSizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL'];
+  const allowedSizes = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'];
   const categories = [['hoodie', 'Худи'], ['tee', 'Футболка']];
   const colors = [['black', 'Чёрный'], ['green', 'Зелёный'], ['burgundy', 'Бордовый'], ['slate', 'Графитовый'], ['white', 'Белый']];
   const productFields = [
@@ -158,7 +158,7 @@
     if (field.key === 'title' && !String(value ?? '').trim()) return 'Введите заголовок.';
     if (field.type === 'select' && !field.options.some(option => option[0] === value)) return 'Выберите значение из списка.';
     if (field.type === 'number' && (value === '' || !Number.isFinite(Number(value)) || !Number.isInteger(Number(value)) || Number(value) < 0 || Number(value) > 10000000)) return 'Введите целую цену от 0 до 10 000 000 ₽.';
-    if (field.type === 'sizes' && (!Array.isArray(value) || !value.length || value.some(size => !allowedSizes.includes(size)))) return 'Укажите размеры из списка: XS, S, M, L, XL, XXL.';
+    if (field.type === 'sizes' && (!Array.isArray(value) || !value.length || value.some(size => !allowedSizes.includes(size)))) return 'Допустимые размеры — XS, S, M, L, XL, XXL (2XL), XXXL (3XL).';
     if (field.type === 'images' && (!Array.isArray(value) || !value.length)) return 'Загрузите хотя бы одну фотографию товара.';
     if (field.type === 'images' && (value.length > MAX_PRODUCT_PHOTOS || new Set(value).size !== value.length || value.some(photo => !validPhotoPath(photo)))) return 'Добавьте до 10 разных фотографий JPG, PNG или WebP.';
     return '';
@@ -314,7 +314,7 @@
         return `<div class="cms-field cms-field--half"><span class="cms-field__label" id="${id}-label">${escapeHTML(field.label)}</span><div class="cms-image-field"><div class="cms-image-field__frame"><img ${value ? `src="${escapeHTML(value)}"` : 'hidden'} alt="${escapeHTML(field.label)}" data-cms-field-image="${field.key}" /><span data-cms-file-note="${field.key}">${value ? 'Фото товара' : 'Фото не загружено'}</span></div><label class="cms-upload-trigger" for="${id}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 14v6h16v-6" /></svg><span>Загрузить фото</span><input id="${id}" type="file" accept="image/jpeg,image/png,image/webp" data-cms-upload="${field.key}" aria-labelledby="${id}-label" aria-describedby="${id}-hint ${errorId}" /></label><p class="cms-field__hint" id="${id}-hint">JPG, PNG или WebP · до 8 МБ</p><button class="cms-image-reset" type="button" data-cms-image-reset="${field.key}">${savedPhoto ? 'Вернуть сохранённое фото' : 'Убрать фото'}</button><p class="cms-field__error" id="${errorId}" data-cms-field-error="${field.key}"></p></div></div>`;
       }
       const formattedValue = field.type === 'sizes' ? value.join(', ') : value;
-      const hintText = field.type === 'sizes' ? 'Через запятую: XS, S, M, L, XL, XXL' : field.hint;
+      const hintText = field.type === 'sizes' ? 'Через запятую — XS, S, M, L, XL, XXL, XXXL. Можно писать 2XL и 3XL.' : field.hint;
       const hint = hintText ? `<p class="cms-field__hint" id="${id}-hint">${escapeHTML(hintText)}</p>` : '';
       const describedBy = `${errorId}${hint ? ` ${id}-hint` : ''}`;
       const input = field.type === 'textarea'
@@ -508,7 +508,8 @@
     const key = input.dataset.cmsField;
     const value = input.value;
     selectedContent()[key] = key === 'price' ? (value === '' ? '' : Number(value))
-      : key === 'sizes' ? [...new Set(value.toUpperCase().split(/[,;\s]+/).filter(Boolean))] : value;
+      : key === 'sizes' ? [...new Set(value.toUpperCase().replace(/Х/g, 'X').split(/[,;\s]+/).filter(Boolean)
+        .map(size => size.replace(/^2XL?$/, 'XXL').replace(/^3XL?$/, 'XXXL')))] : value;
     applyEdit();
   });
 

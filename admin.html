@@ -12,8 +12,8 @@
   <link rel="stylesheet" href="admin.css?v=20261025-1" />
   <link rel="stylesheet" href="management.css?v=20261015-2" />
   <script defer src="catalog-data.js?v=20261011-2"></script>
-  <script defer src="cms-data.js?v=20261025-1"></script>
-  <script defer src="admin.js?v=20261025-1"></script>
+  <script defer src="cms-data.js?v=20261222-1"></script>
+  <script defer src="admin.js?v=20261222-1"></script>
 </head>
 <body class="page-admin">
   <a class="skip-link" href="#main-content">Перейти к содержимому</a>

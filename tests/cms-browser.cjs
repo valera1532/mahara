@@ -325,7 +325,7 @@ async function run() {
     await page.locator('[data-cms-field="price"]').fill('13579');
     await page.locator('[data-cms-field="sizes"]').fill('UNKNOWN');
     check((await page.locator('[data-cms-field-error="sizes"]').textContent()).includes('XS'), 'Unknown sizes have a clear validation error');
-    await page.locator('[data-cms-field="sizes"]').fill('XS, M, XL');
+    await page.locator('[data-cms-field="sizes"]').fill('XS, S, M, L, XL, 2xl, XXL, 3хL, 3X');
     await page.locator('[data-cms-field="description"]').fill(productDescription);
     for (const [key,value] of Object.entries(productFacts)) await page.locator(`[data-cms-field="${key}"]`).fill(value);
     check((await page.locator('[data-cms-preview-fact="composition"]').textContent()).includes(productFacts.composition), 'Product preview includes entered facts');
@@ -373,7 +373,7 @@ async function run() {
     equal(content.products.length, initial.products.length + 1, 'New product is persisted once');
     const product = content.products.find(item => item.id === productId);
     check(Boolean(product), 'Persistent identifier survives save normalization');
-    equal([product.title, product.category, product.color, product.price, product.sizes, product.image, product.altImage, product.description], [productTitle, 'tee', 'burgundy', 13579, ['XS', 'M', 'XL'], mainImage, altImage, productDescription], 'All new-product fields persist together');
+    equal([product.title, product.category, product.color, product.price, product.sizes, product.image, product.altImage, product.description], [productTitle, 'tee', 'burgundy', 13579, ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'], mainImage, altImage, productDescription], 'All new-product fields persist together');
     for (const [key,value] of Object.entries(productFacts)) equal(product[key], value, `${key}: factual content is persisted`);
     check(Number.isInteger(product.width) && product.width > 0 && product.width <= 1600 && Number.isInteger(product.height) && product.height <= 1600, 'Uploaded primary image stores its prepared dimensions');
 
@@ -396,7 +396,7 @@ async function run() {
     for (const [key,value] of Object.entries(productFacts)) equal(await detail.locator(`[data-product-fact="${key}"] dd`).textContent(), value, `${key}: product page displays factual content literally`);
     equal(await detail.locator('#facts-xss-probe').count(), 0, 'Product facts cannot inject markup');
     equal((await detail.locator('.product-detail__price').textContent()).replace(/\s/g, ''), '13579₽', 'Product page displays the integer price');
-    equal(await detail.locator('[data-product-detail] [data-size-choice]').allTextContents(), ['XS', 'M', 'XL'], 'Product page displays the saved sizes');
+    equal(await detail.locator('[data-product-detail] [data-size-choice]').allTextContents(), ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL'], 'Product page displays the saved sizes');
     await imageLoaded(detail, '.product-gallery__viewport .swiper-slide:nth-child(1) > img', mainImage);
     await detail.locator('[data-gallery-thumb="1"]').click();
     await imageLoaded(detail, '.product-gallery__viewport .swiper-slide:nth-child(2) > img', altImage);

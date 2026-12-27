@@ -322,7 +322,7 @@ function mhRenderHead(string $route, array $sections, array $products, ?array $p
     $json = mhRenderJson(['@context' => 'https://schema.org', '@graph' => $graph]);
     $galleryStyles = $product === null ? '' : "\n  <link rel=\"stylesheet\" href=\"/assets/vendor/swiper/swiper-bundle.min.css?v=14.3.0\" />\n  <link rel=\"stylesheet\" href=\"/product-gallery.css?v=20261015-1\" />";
     $galleryScripts = $product === null ? '' : "\n  <script defer src=\"/assets/vendor/swiper/swiper-bundle.min.js?v=14.3.0\"></script>\n  <script defer src=\"/product-gallery.js?v=20261015-2\"></script>";
-    $cmsVersion = '20261025-1';
+    $cmsVersion = '20261222-1';
     return <<<HTML
 <head>
   <meta charset="utf-8" />
@@ -352,7 +352,7 @@ function mhRenderHead(string $route, array $sections, array $products, ?array $p
   <script type="application/ld+json">{$json}</script>
   <script defer src="catalog-data.js?v=20261020-1"></script>{$galleryScripts}
   <script defer src="cms-data.js?v={$cmsVersion}"></script>
-  <script defer src="script.js?v=20261125-1"></script>
+  <script defer src="script.js?v=20261222-1"></script>
 </head>
 HTML;
 }

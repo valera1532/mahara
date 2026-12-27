@@ -25,7 +25,7 @@
   const MAX_UNITS = 50;
   const MAX_LINES = 30;
   const validId = value => typeof value === 'string' && /^[a-z0-9][a-z0-9-]{0,79}$/.test(value);
-  const validSizes = new Set(['XS', 'S', 'M', 'L', 'XL', 'XXL']);
+  const validSizes = new Set(['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL']);
 
   const state = {
     cart: readCart(),
